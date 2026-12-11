@@ -241,18 +241,33 @@ export default function App() {
 
   const diagnostics = useMemo(() => lintVbaCode(activeModule.code), [activeModule.code]);
 
+  const [resetCursorTick, setResetCursorTick] = useState(0);
+  const cursorLineRef = useRef<number>(1);
+  const handleCursorLineChange = useCallback((line: number) => {
+    cursorLineRef.current = line;
+  }, []);
+
+  const handleClearExecution = useCallback(() => {
+    setExecutionResult({
+      status: 'idle',
+      headline: 'Cleared',
+      detail: 'Ready to run.',
+      durationMs: 0,
+      logs: [],
+      changedCellsCount: 0,
+    });
+  }, []);
+
   const handleRunMacro = useCallback(
-    (overrideCode?: string, overrideSheets?: SheetData[], overrideSheetId?: string, overrideRange?: CellRange) => {
-      const targetCode = overrideCode ?? activeModule.code;
-      const targetSheets = overrideSheets ?? sheets;
-      const targetSheetId = overrideSheetId ?? activeSheetId;
-      const targetRange = overrideRange ?? selectedRange;
+    (overrideCursorLine?: number) => {
+      const targetLine = overrideCursorLine ?? cursorLineRef.current;
 
       const output = executeVbaMacro({
-        code: targetCode,
-        sheets: targetSheets,
-        activeSheetId: targetSheetId,
-        selectedRange: targetRange,
+        code: activeModule.code,
+        sheets,
+        activeSheetId,
+        selectedRange,
+        cursorLine: targetLine,
       });
 
       setExecutionResult(output.result);
@@ -351,6 +366,8 @@ export default function App() {
     setActiveSheetId(blankSnap.activeSheetId);
     setSelectedRange(blankSnap.selectedRange);
     setHistoryState({ items: [blankSnap], index: 0 });
+    cursorLineRef.current = 1;
+    setResetCursorTick((t) => t + 1);
     setExecutionResult({
       status: 'idle',
       headline: 'Ready',
@@ -513,19 +530,12 @@ export default function App() {
                   onAddModule={handleAddModule}
                   onCloseModule={handleCloseModule}
                   onChangeCode={handleChangeModuleCode}
-                  onRunMacro={() => handleRunMacro()}
+                  onCursorLineChange={handleCursorLineChange}
+                  resetCursorTick={resetCursorTick}
+                  onRunMacro={(line) => handleRunMacro(line)}
                   diagnostics={diagnostics}
                   executionResult={executionResult}
-                  onClearExecution={() =>
-                    setExecutionResult({
-                      status: 'idle',
-                      headline: 'Cleared',
-                      detail: 'Ready to run.',
-                      durationMs: 0,
-                      logs: [],
-                      changedCellsCount: 0,
-                    })
-                  }
+                  onClearExecution={handleClearExecution}
                 />
               </div>
             </section>

@@ -50,10 +50,20 @@ type VbaValue =
 
 interface ProcedureDef {
   name: string;
+  displayName: string;
   kind: 'sub' | 'function';
   params: string[];
   startLine: number; // index in lines[]
   endLine: number;
+  headerLineNum: number; // 1-based inclusive
+  endLineNum: number; // 1-based inclusive
+}
+
+export interface VbaSubRange {
+  name: string;
+  displayName: string;
+  startLineNum: number; // 1-based inclusive (Sub ... line)
+  endLineNum: number; // 1-based inclusive (End Sub line)
 }
 
 class VbaRuntimeError extends Error {
@@ -79,6 +89,7 @@ export interface RunMacroInput {
   sheets: SheetData[];
   activeSheetId: string;
   selectedRange: CellRange;
+  cursorLine?: number;
 }
 
 export interface RunMacroOutput {
@@ -89,6 +100,68 @@ export interface RunMacroOutput {
 }
 
 const MAX_STEPS = 50000;
+
+export function extractSubProcedures(code: string): VbaSubRange[] {
+  const rawLines = code.split('\n');
+  const subs: VbaSubRange[] = [];
+  let activeSub: VbaSubRange | null = null;
+  let insideFunc = false;
+
+  for (let i = 0; i < rawLines.length; i++) {
+    const lineNum = i + 1;
+    const tokens = tokenizeVbaLine(rawLines[i], lineNum).filter(
+      (t) => t.type !== 'whitespace' && t.type !== 'comment'
+    );
+    if (tokens.length === 0) continue;
+
+    const w0 = tokens[0].value.toLowerCase();
+    const w1 = tokens[1]?.value.toLowerCase() ?? '';
+    const isDecl =
+      w0 === 'sub' ||
+      w0 === 'function' ||
+      ((w0 === 'public' || w0 === 'private') && (w1 === 'sub' || w1 === 'function'));
+
+    if (isDecl) {
+      const idx = w0 === 'public' || w0 === 'private' ? 1 : 0;
+      const kind = tokens[idx].value.toLowerCase();
+      const nameTok = tokens[idx + 1];
+      if (activeSub) {
+        activeSub.endLineNum = Math.max(activeSub.startLineNum, lineNum - 1);
+        subs.push(activeSub);
+        activeSub = null;
+      }
+      if (kind === 'sub' && nameTok) {
+        insideFunc = false;
+        activeSub = {
+          name: nameTok.value.toLowerCase(),
+          displayName: nameTok.value,
+          startLineNum: lineNum,
+          endLineNum: rawLines.length,
+        };
+      } else if (kind === 'function') {
+        insideFunc = true;
+      }
+      continue;
+    }
+
+    if (w0 === 'end' && w1 === 'sub' && activeSub) {
+      activeSub.endLineNum = lineNum;
+      subs.push(activeSub);
+      activeSub = null;
+      continue;
+    }
+
+    if (w0 === 'end' && w1 === 'function' && insideFunc) {
+      insideFunc = false;
+    }
+  }
+
+  if (activeSub) {
+    subs.push(activeSub);
+  }
+
+  return subs;
+}
 
 export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
   const startTime = performance.now();
@@ -149,7 +222,7 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
   }));
 
   const procedures = new Map<string, ProcedureDef>();
-  let firstSub: ProcedureDef | null = null;
+  const subList: ProcedureDef[] = [];
   let currentProc: ProcedureDef | null = null;
 
   for (let i = 0; i < parsedLines.length; i++) {
@@ -191,13 +264,16 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
       }
       currentProc = {
         name: nameTok.value.toLowerCase(),
+        displayName: nameTok.value,
         kind,
         params,
         startLine: i + 1,
         endLine: parsedLines.length - 1,
+        headerLineNum: parsedLines[i].lineNum,
+        endLineNum: parsedLines[parsedLines.length - 1]?.lineNum ?? parsedLines[i].lineNum,
       };
-      if (kind === 'sub' && !firstSub) {
-        firstSub = currentProc;
+      if (kind === 'sub') {
+        subList.push(currentProc);
       }
       procedures.set(currentProc.name, currentProc);
       continue;
@@ -205,17 +281,46 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
 
     if (currentProc && w0 === 'end' && (w1 === 'sub' || w1 === 'function')) {
       currentProc.endLine = i - 1;
+      currentProc.endLineNum = parsedLines[i].lineNum;
       currentProc = null;
     }
   }
 
-  if (!firstSub) {
+  if (subList.length === 0) {
     return makeErrorResult(
       input,
       startTime,
       1,
       'No runnable Sub procedure found. Wrap your code in Sub MyMacro() ... End Sub.'
     );
+  }
+
+  let targetSub: ProcedureDef;
+  if (subList.length === 1) {
+    targetSub = subList[0];
+  } else {
+    const cursorLine = input.cursorLine;
+    const matched =
+      cursorLine !== undefined
+        ? subList.find((s) => cursorLine >= s.headerLineNum && cursorLine <= s.endLineNum)
+        : undefined;
+
+    if (!matched) {
+      return {
+        sheets: input.sheets,
+        activeSheetId: input.activeSheetId,
+        selectedRange: input.selectedRange,
+        result: {
+          status: 'warning',
+          headline: '請將游標放在要執行的 Sub 裡',
+          detail: `此模組共有 ${subList.length} 個 Sub（${subList.map((s) => s.displayName).join('、')}），請先將游標停在其中一個 Sub ... End Sub 區塊內再按下啟動。`,
+          durationMs: 0,
+          logs: [],
+          changedCellsCount: 0,
+        },
+      };
+    }
+    targetSub = matched;
   }
 
   const logs: ExecutionLogEntry[] = [];
@@ -1676,7 +1781,7 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
   };
 
   try {
-    runProcedure(firstSub, []);
+    runProcedure(targetSub, []);
     sheets = recalculateSheets(sheets);
 
     const durationMs = Math.max(1, Math.round(performance.now() - startTime));
@@ -1686,7 +1791,7 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
       selectedRange,
       result: {
         status: 'success',
-        headline: 'Macro ran successfully',
+        headline: `${targetSub.displayName} ran successfully`,
         detail:
           changedCells.size > 0
             ? `Your spreadsheet is up to date (${changedCells.size} cell${changedCells.size === 1 ? '' : 's'} updated).`
@@ -1694,6 +1799,7 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
         durationMs,
         logs,
         changedCellsCount: changedCells.size,
+        executedSubName: targetSub.displayName,
       },
     };
   } catch (err) {

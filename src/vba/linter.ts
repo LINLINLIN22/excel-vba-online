@@ -11,6 +11,7 @@ export function lintVbaCode(code: string): VbaDiagnostic[] {
   const diagnostics: VbaDiagnostic[] = [];
   const lines = code.split('\n');
   const stack: BlockFrame[] = [];
+  const declaredProcs = new Set<string>();
   let hasSubOrFunc = false;
 
   for (let i = 0; i < lines.length; i++) {
@@ -91,7 +92,9 @@ export function lintVbaCode(code: string): VbaDiagnostic[] {
         (secondLower === 'sub' || secondLower === 'function'))
     ) {
       hasSubOrFunc = true;
-      const isFunc = firstLower === 'function' || secondLower === 'function';
+      const declIdx = firstLower === 'public' || firstLower === 'private' ? 1 : 0;
+      const isFunc = tokens[declIdx].value.toLowerCase() === 'function';
+      const nameTok = tokens[declIdx + 1];
       if (stack.some((b) => b.kind === 'sub' || b.kind === 'function')) {
         diagnostics.push({
           line: lineNum,
@@ -99,6 +102,18 @@ export function lintVbaCode(code: string): VbaDiagnostic[] {
           severity: 'error',
           message: 'Nested Sub/Function is not allowed. Close the previous procedure with End Sub/End Function.',
         });
+      } else if (nameTok) {
+        const procKey = nameTok.value.toLowerCase();
+        if (declaredProcs.has(procKey)) {
+          diagnostics.push({
+            line: lineNum,
+            col: nameTok.col,
+            severity: 'error',
+            message: `Duplicate procedure name "${nameTok.value}" in the same module.`,
+          });
+        } else {
+          declaredProcs.add(procKey);
+        }
       }
       stack.push({
         kind: isFunc ? 'function' : 'sub',

@@ -1,5 +1,6 @@
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   Plus,
   Sparkles,
@@ -11,6 +12,7 @@ import {
   VbaDiagnostic,
   VbaModule,
 } from '../types/workbook';
+import { extractSubProcedures } from '../vba/interpreter';
 import { tokenizeVbaLine, VbaTokenType } from '../vba/lexer';
 import {
   getAutocompleteSuggestions,
@@ -25,7 +27,9 @@ interface VbaEditorPaneProps {
   onAddModule: () => void;
   onCloseModule: (id: string) => void;
   onChangeCode: (code: string) => void;
-  onRunMacro: () => void;
+  onCursorLineChange?: (line: number) => void;
+  resetCursorTick?: number;
+  onRunMacro: (cursorLine?: number) => void;
   diagnostics: VbaDiagnostic[];
   executionResult: ExecutionResult;
   onClearExecution: () => void;
@@ -52,6 +56,8 @@ export function VbaEditorPane({
   onAddModule,
   onCloseModule,
   onChangeCode,
+  onCursorLineChange,
+  resetCursorTick = 0,
   onRunMacro,
   diagnostics,
   executionResult,
@@ -69,7 +75,23 @@ export function VbaEditorPane({
   const preRef = useRef<HTMLPreElement | null>(null);
   const gutterRef = useRef<HTMLDivElement | null>(null);
 
-  const [cursorPos, setCursorPos] = useState(0);
+  const [cursorPosByModule, setCursorPosByModule] = useState<Record<string, number>>({});
+  const cursorPos = Math.min(cursorPosByModule[activeModule.id] ?? 0, code.length);
+  const setCursorPos = (pos: number) => {
+    setCursorPosByModule((prev) => ({
+      ...prev,
+      [activeModule.id]: pos,
+    }));
+  };
+
+  useEffect(() => {
+    if (resetCursorTick === 0) return;
+    setCursorPosByModule((prev) => ({
+      ...prev,
+      [activeModule.id]: 0,
+    }));
+  }, [resetCursorTick, activeModule.id]);
+
   const [acItems, setAcItems] = useState<VbaSuggestion[]>([]);
   const [acIndex, setAcIndex] = useState(0);
   const [acReplaceStart, setAcReplaceStart] = useState(0);
@@ -85,6 +107,25 @@ export function VbaEditorPane({
       cursorCol: split[split.length - 1].length + 1,
     };
   }, [code, cursorPos]);
+
+  const subProcedures = useMemo(() => extractSubProcedures(code), [code]);
+  const activeSub = useMemo(
+    () =>
+      subProcedures.find(
+        (s) => cursorLine >= s.startLineNum && cursorLine <= s.endLineNum
+      ) ?? null,
+    [subProcedures, cursorLine]
+  );
+
+  useEffect(() => {
+    onCursorLineChange?.(cursorLine);
+  }, [cursorLine, activeModule.id, onCursorLineChange]);
+
+  useEffect(() => {
+    if (executionResult.status === 'warning' && activeSub) {
+      onClearExecution();
+    }
+  }, [executionResult.status, activeSub, onClearExecution]);
 
   // Map diagnostics by line
   const diagByLine = useMemo(() => {
@@ -179,7 +220,10 @@ export function VbaEditorPane({
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();
       setAcOpen(false);
-      onRunMacro();
+      const pos = ta.selectionStart ?? 0;
+      const lineAtKey = code.slice(0, Math.min(pos, code.length)).split('\n').length;
+      setCursorPos(pos);
+      onRunMacro(lineAtKey);
       return;
     }
 
@@ -287,9 +331,22 @@ export function VbaEditorPane({
           </p>
         </div>
 
-        <span className="px-2 py-0.5 rounded border border-[#DCE5DF] dark:border-[#294234] bg-[#F7FAF8] dark:bg-[#192D22] text-[11px] font-medium text-[#526359] dark:text-[#9CB3A6] shrink-0">
-          VBA
-        </span>
+        <div className="flex items-center gap-2 shrink-0">
+          {subProcedures.length >= 2 && (
+            <span
+              className={`px-2 py-0.5 rounded border text-[11px] font-medium whitespace-nowrap ${
+                activeSub
+                  ? 'border-[#BCE3CB] dark:border-[#245238] bg-[#EAF7EF] dark:bg-[#163122] text-[#157347] dark:text-[#6EE7A0]'
+                  : 'border-[#F5D08A] dark:border-[#634818] bg-[#FFFBEB] dark:bg-[#2E220D] text-[#B45309] dark:text-[#FCD34D]'
+              }`}
+            >
+              {activeSub ? `Sub: ${activeSub.displayName}` : '游標未在 Sub 內'}
+            </span>
+          )}
+          <span className="px-2 py-0.5 rounded border border-[#DCE5DF] dark:border-[#294234] bg-[#F7FAF8] dark:bg-[#192D22] text-[11px] font-medium text-[#526359] dark:text-[#9CB3A6] shrink-0">
+            VBA
+          </span>
+        </div>
       </div>
 
       {/* Module Tab Strip (Dark Forest Bar) */}
@@ -440,6 +497,7 @@ export function VbaEditorPane({
               updateAutocomplete(next, pos);
             }}
             onClick={(e) => setCursorPos(e.currentTarget.selectionStart)}
+            onSelect={(e) => setCursorPos(e.currentTarget.selectionStart)}
             onKeyUp={(e) => {
               if (!['ArrowUp', 'ArrowDown', 'Enter', 'Tab', 'Escape'].includes(e.key)) {
                 setCursorPos(e.currentTarget.selectionStart);
@@ -514,6 +572,42 @@ export function VbaEditorPane({
         ))}
       </div>
 
+      {/* Multi-Sub Cursor Placement Prompt */}
+      {executionResult.status === 'warning' && (
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[#2B210E] border-t border-[#634818] text-xs text-[#FDE68A]">
+          <div className="flex items-center gap-2 min-w-0 flex-1">
+            <AlertTriangle className="w-3.5 h-3.5 text-[#FBBF24] shrink-0" />
+            <span className="leading-snug">
+              <strong>{executionResult.headline}：</strong>
+              {executionResult.detail}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {subProcedures.map((sub) => (
+              <button
+                key={`${sub.name}-${sub.startLineNum}`}
+                type="button"
+                onClick={() => {
+                  jumpToLine(sub.startLineNum);
+                  onClearExecution();
+                }}
+                className="px-2 py-0.5 rounded bg-[#423214] hover:bg-[#57421B] border border-[#785921] text-[11px] font-mono text-[#FDE68A] transition-colors cursor-pointer"
+              >
+                {sub.displayName}
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={onClearExecution}
+              aria-label="Dismiss prompt"
+              className="p-0.5 rounded text-[#FCD34D] hover:text-white shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Compact Inline Error or Debug.Print / MsgBox Output (only shown when triggered) */}
       {executionResult.status === 'error' && (
         <div className="flex items-center justify-between gap-2 px-3 py-2 bg-[#2B1515] border-t border-[#5C2323] text-xs text-[#FCA5A5]">
@@ -568,8 +662,8 @@ export function VbaEditorPane({
 
       {/* Editor Status Bar */}
       <div className="flex items-center justify-between gap-3 px-4 py-1.5 bg-[#182B21] dark:bg-[#132219] border-t border-[#243B2E] text-[11px] text-[#8DA99A] tabular-nums shrink-0">
-        <div className="flex items-center gap-3">
-          <span>
+        <div className="flex items-center gap-3 min-w-0">
+          <span className="whitespace-nowrap">
             Ln {cursorLine}, Col {cursorCol}
           </span>
           {errorCount > 0 ? (
@@ -579,22 +673,25 @@ export function VbaEditorPane({
                 const first = diagnostics.find((d) => d.severity === 'error');
                 if (first) jumpToLine(first.line);
               }}
-              className="text-[#FCA5A5] hover:underline font-medium"
+              className="text-[#FCA5A5] hover:underline font-medium whitespace-nowrap"
             >
               {errorCount} syntax {errorCount === 1 ? 'issue' : 'issues'}
             </button>
           ) : (
-            <span className="text-[#6EE7A0]">Syntax OK</span>
+            <span className="text-[#6EE7A0] whitespace-nowrap">Syntax OK</span>
           )}
           {executionResult.status === 'success' && (
-            <span className="inline-flex items-center gap-1 text-[#A7F3D0]">
-              <CheckCircle2 className="w-3 h-3" />
-              <span>Ran in {(executionResult.durationMs / 1000).toFixed(2)}s</span>
+            <span className="inline-flex items-center gap-1 text-[#A7F3D0] truncate">
+              <CheckCircle2 className="w-3 h-3 shrink-0" />
+              <span className="truncate">
+                Ran {executionResult.executedSubName ?? 'macro'} in{' '}
+                {(executionResult.durationMs / 1000).toFixed(2)}s
+              </span>
             </span>
           )}
         </div>
 
-        <div className="flex items-center gap-4">
+        <div className="flex items-center gap-4 shrink-0">
           <span>Spaces: 4</span>
           <span>VBA</span>
         </div>

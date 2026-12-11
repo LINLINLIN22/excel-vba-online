@@ -309,4 +309,45 @@ End Sub`,
 End Sub`,
     sheets: [createBlankSheet('Sheet1')],
   },
+  {
+    id: 'multi-sub-workflow',
+    title: '單一模組多個 Sub 分段執行',
+    category: '自動化',
+    difficulty: '初階',
+    description:
+      '示範在同一個 .bas 模組中撰寫 3 個獨立的 Sub 程序，將編輯器游標停在哪一個 Sub 裡就能單獨執行該段巨集。',
+    tipTitle: '游標指向啟動特定 Sub',
+    tipBody:
+      '同一個 .bas 模組包含多個 Sub 時，請把游標點擊在想執行的 Sub ... End Sub 區塊內再按下 Run macro；若停在兩個 Sub 之間則會收到提示。',
+    selectedRange: { start: { row: 1, col: 1 }, end: { row: 1, col: 1 } },
+    code: `Sub Step1_CreateHeader()
+    ' 將游標放在此 Sub 內按啟動，可先建立報表標題
+    Range("A1").Value = "Item"
+    Range("B1").Value = "Qty"
+    Range("C1").Value = "Total"
+
+    With Range("A1:C1")
+        .Interior.Color = RGB(33, 115, 70)
+        .Font.Color = RGB(255, 255, 255)
+        .Font.Bold = True
+    End With
+End Sub
+
+Sub Step2_FillSampleRows()
+    ' 將游標移至此 Sub 內按啟動，填入品項明細
+    Range("A2").Value = "Keyboard": Range("B2").Value = 5: Range("C2").Value = 1200
+    Range("A3").Value = "Mouse": Range("B3").Value = 10: Range("C3").Value = 650
+    Range("A4").Value = "Monitor": Range("B4").Value = 3: Range("C4").Value = 4800
+    Range("C2:C4").NumberFormat = "$#,##0"
+End Sub
+
+Sub Step3_AddTotal()
+    ' 將游標移至此 Sub 內按啟動，加上合計列與公式
+    Range("A6").Value = "Grand Total"
+    Range("C6").Formula = "=SUM(C2:C4)"
+    Range("C6").NumberFormat = "$#,##0"
+    Range("A6:C6").Font.Bold = True
+End Sub`,
+    sheets: [createBlankSheet('Sheet1')],
+  },
 ];

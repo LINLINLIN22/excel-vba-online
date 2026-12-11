@@ -61,13 +61,14 @@ export interface ExecutionLogEntry {
 }
 
 export interface ExecutionResult {
-  status: 'idle' | 'success' | 'error';
+  status: 'idle' | 'success' | 'error' | 'warning';
   headline: string;
   detail: string;
   durationMs: number;
   logs: ExecutionLogEntry[];
   changedCellsCount: number;
   errorLine?: number;
+  executedSubName?: string;
 }
 
 export interface ExamplePreset {
