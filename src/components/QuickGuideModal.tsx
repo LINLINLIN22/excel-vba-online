@@ -44,17 +44,17 @@ export function QuickGuideModal({
             </div>
             <div>
               <h2 id="quick-guide-title" className="text-base font-semibold">
-                VBA Quick Reference &amp; Shortcuts
+                VBA 快速參考與快捷鍵
               </h2>
               <p className="text-xs text-[#526359] dark:text-[#9CB3A6]">
-                Client-side Excel VBA simulator reference
+                Excel VBA 模擬器常用語法與操作說明
               </p>
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close quick guide"
+            aria-label="關閉快速指南"
             className="p-2 rounded-lg text-[#526359] dark:text-[#9CB3A6] hover:bg-[#F1F5F2] dark:hover:bg-[#1B3124] transition-colors"
           >
             <X className="w-4 h-4" />
@@ -90,7 +90,7 @@ export function QuickGuideModal({
         {/* Footer */}
         <div className="flex items-center justify-between px-6 py-3.5 border-t border-[#E5ECE8] dark:border-[#21362A] bg-[#F7FAF8] dark:bg-[#0F1D15]">
           <span className="text-xs text-[#526359] dark:text-[#8FA699]">
-            All macros run locally in your browser without uploading data.
+            所有巨集皆於瀏覽器本機執行，不會上傳任何資料。
           </span>
           <div className="flex items-center gap-2">
             <button
@@ -102,7 +102,7 @@ export function QuickGuideModal({
               className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-[#157347] hover:bg-[#12633B] text-white transition-colors"
             >
               <BookOpen className="w-3.5 h-3.5" />
-              <span>Open Learn VBA</span>
+              <span>前往 Learn VBA</span>
             </button>
           </div>
         </div>
