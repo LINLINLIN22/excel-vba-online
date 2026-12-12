@@ -155,6 +155,7 @@ export const QUICK_GUIDE_SECTIONS = [
       { key: 'Cells(row, col)', desc: 'Dynamic numeric cell addressing' },
       { key: 'Sheets("Name")', desc: 'Target any worksheet in the workbook' },
       { key: '.Offset(r, c) / .End(xlUp)', desc: 'Relative navigation & last-row detection' },
+      { key: '.Merge / .UnMerge / .MergeCells', desc: 'Merge or unmerge cells across rows/columns' },
       { key: 'WorksheetFunction', desc: 'Sum, Average, Count, Min, Max, Round' },
     ],
   },

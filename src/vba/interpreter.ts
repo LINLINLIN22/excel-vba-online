@@ -1,10 +1,14 @@
 import {
   colLetterToIndex,
   coordToAddress,
+  findMergeContaining,
+  isCoordInRange,
+  isMergeOrigin,
   iterateRangeCoords,
   normalizeRange,
   parseRangeAddress,
   rangeToAddress,
+  rangesOverlap,
   vbaColorToCss,
 } from '../spreadsheet/addressing';
 import { recalculateSheets } from '../spreadsheet/formulaEngine';
@@ -16,6 +20,7 @@ import {
   ExecutionResult,
   HorizontalAlign,
   SheetData,
+  VerticalAlign,
 } from '../types/workbook';
 import { tokenizeVbaLine, VbaToken } from './lexer';
 import { lintVbaCode } from './linter';
@@ -171,6 +176,10 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
   let sheets: SheetData[] = input.sheets.map((s) => ({
     ...s,
     colWidths: { ...s.colWidths },
+    merges: (s.merges ?? []).map((m) => ({
+      start: { ...m.start },
+      end: { ...m.end },
+    })),
     cells: Object.fromEntries(
       Object.entries(s.cells).map(([k, v]) => [
         k,
@@ -552,6 +561,47 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
             range: { start: { row: r, col: c }, end: { row: r, col: c } },
           };
         }
+        if (p === 'merge') {
+          const across = Boolean(coercePrimitive(args?.[0]));
+          mergeRange(target, across);
+          return null;
+        }
+        if (p === 'unmerge') {
+          unmergeRange(target);
+          return null;
+        }
+        if (p === 'mergecells') {
+          const sheet = getSheetByNameOrIndex(target.sheetName, lineNum);
+          const coords = iterateRangeCoords(target.range);
+          const matchingMerges = coords.map((c) => findMergeContaining(sheet.merges, c));
+          if (matchingMerges.every((m) => !m)) return false;
+          const firstMerge = matchingMerges[0];
+          if (
+            firstMerge &&
+            matchingMerges.every(
+              (m) =>
+                m &&
+                m.start.row === firstMerge.start.row &&
+                m.start.col === firstMerge.start.col &&
+                m.end.row === firstMerge.end.row &&
+                m.end.col === firstMerge.end.col
+            )
+          ) {
+            return true;
+          }
+          return null;
+        }
+        if (p === 'mergearea') {
+          const sheet = getSheetByNameOrIndex(target.sheetName, lineNum);
+          const merge = findMergeContaining(sheet.merges, target.range.start);
+          return {
+            kind: 'range',
+            sheetName: target.sheetName,
+            range: merge
+              ? { start: { ...merge.start }, end: { ...merge.end } }
+              : { start: { ...target.range.start }, end: { ...target.range.start } },
+          };
+        }
         if (p === 'clear' || p === 'clearcontents' || p === 'clearformats') {
           applyRangeMethod(target, p);
           return null;
@@ -596,6 +646,7 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
           cols: 7,
           cells: {},
           colWidths: { 1: 102, 2: 76, 3: 84, 4: 74, 5: 74, 6: 74, 7: 74 },
+          merges: [],
         };
         sheets.push(newSheet);
         activeSheetId = newSheet.id;
@@ -609,6 +660,57 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
     throw new VbaRuntimeError(`Unsupported property or method ".${prop}".`, lineNum);
   };
 
+  const mergeSingleBox = (sheet: SheetData, box: CellRange) => {
+    const norm = normalizeRange(box);
+    ensureSheetSize(sheet, norm.end.row, norm.end.col);
+    sheet.merges = (sheet.merges ?? []).filter((m) => !rangesOverlap(m, norm));
+    if (norm.start.row === norm.end.row && norm.start.col === norm.end.col) {
+      return;
+    }
+    const coords = iterateRangeCoords(norm);
+    for (const c of coords) {
+      if (!isMergeOrigin(norm, c)) {
+        writeCell(sheet.name, c.row, c.col, (prev) => ({
+          ...prev,
+          value: null,
+          formula: undefined,
+        }));
+      } else {
+        changedCells.add(`${sheet.name}!${coordToAddress(c)}`);
+      }
+    }
+    sheet.merges.push(norm);
+  };
+
+  const mergeRange = (target: RangeRef, across: boolean) => {
+    const sheet = sheets.find((s) => s.name.toLowerCase() === target.sheetName.toLowerCase());
+    if (!sheet) return;
+    const norm = normalizeRange(target.range);
+    if (across) {
+      for (let r = norm.start.row; r <= norm.end.row; r++) {
+        mergeSingleBox(sheet, {
+          start: { row: r, col: norm.start.col },
+          end: { row: r, col: norm.end.col },
+        });
+      }
+    } else {
+      mergeSingleBox(sheet, norm);
+    }
+    sheets = recalculateSheets(sheets);
+  };
+
+  const unmergeRange = (target: RangeRef) => {
+    const sheet = sheets.find((s) => s.name.toLowerCase() === target.sheetName.toLowerCase());
+    if (!sheet || !sheet.merges?.length) return;
+    const norm = normalizeRange(target.range);
+    const removed = sheet.merges.filter((m) => rangesOverlap(m, norm));
+    if (removed.length === 0) return;
+    sheet.merges = sheet.merges.filter((m) => !rangesOverlap(m, norm));
+    for (const m of removed) {
+      changedCells.add(`${sheet.name}!${coordToAddress(m.start)}`);
+    }
+  };
+
   const applyRangeMethod = (target: RangeRef, method: string) => {
     const coords = iterateRangeCoords(target.range);
     for (const c of coords) {
@@ -618,6 +720,9 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
         if (method === 'clearformats') return { value: prev.value, formula: prev.formula };
         return prev;
       });
+    }
+    if (method === 'clear' || method === 'clearformats') {
+      unmergeRange(target);
     }
   };
 
@@ -666,8 +771,46 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
     }
 
     const joined = normalizedPath.join('.');
-    const coords = iterateRangeCoords(rangeTarget.range);
     const prim = coercePrimitive(value);
+
+    if (joined === 'mergecells') {
+      if (toBool(prim)) {
+        mergeRange(rangeTarget, false);
+      } else {
+        unmergeRange(rangeTarget);
+      }
+      return;
+    }
+
+    const sheetObj = sheets.find(
+      (sh) => sh.name.toLowerCase() === rangeTarget!.sheetName.toLowerCase()
+    );
+    const rawCoords = iterateRangeCoords(rangeTarget.range);
+    const isValueAssign = joined === 'value' || joined === 'value2' || joined === 'formula';
+
+    // When writing Value/Formula into merged cells, target the merge origin cell once
+    const coords = (() => {
+      if (!sheetObj?.merges?.length) return rawCoords;
+      const seen = new Set<string>();
+      const out: typeof rawCoords = [];
+      for (const c of rawCoords) {
+        const merge = findMergeContaining(sheetObj.merges, c);
+        const eff = merge && isValueAssign ? merge.start : c;
+        const key = `${eff.row},${eff.col}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          out.push(eff);
+        }
+        if (!isValueAssign && merge && !isMergeOrigin(merge, c)) {
+          const originKey = `${merge.start.row},${merge.start.col}`;
+          if (!seen.has(originKey)) {
+            seen.add(originKey);
+            out.push(merge.start);
+          }
+        }
+      }
+      return out;
+    })();
 
     for (const coord of coords) {
       writeCell(rangeTarget.sheetName, coord.row, coord.col, (prev) => {
@@ -730,6 +873,14 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
           nextStyle.horizontalAlign = align;
           return { ...prev, style: nextStyle };
         }
+        if (joined === 'verticalalignment') {
+          const s = String(prim ?? '').toLowerCase();
+          let vAlign: VerticalAlign = 'middle';
+          if (s === 'xltop' || s === 'top' || s === '-4160') vAlign = 'top';
+          else if (s === 'xlbottom' || s === 'bottom' || s === '-4107') vAlign = 'bottom';
+          nextStyle.verticalAlign = vAlign;
+          return { ...prev, style: nextStyle };
+        }
         if (joined === 'wraptext') {
           nextStyle.wrapText = Boolean(prim);
           return { ...prev, style: nextStyle };
@@ -745,12 +896,9 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
           return { ...prev, style: nextStyle };
         }
         if (joined === 'columnwidth') {
-          const sheet = sheets.find(
-            (sh) => sh.name.toLowerCase() === rangeTarget!.sheetName.toLowerCase()
-          );
           const w = Number(prim);
-          if (sheet && Number.isFinite(w) && w > 0) {
-            sheet.colWidths[coord.col] = Math.max(48, Math.min(320, Math.round(w * 8)));
+          if (sheetObj && Number.isFinite(w) && w > 0) {
+            sheetObj.colWidths[coord.col] = Math.max(48, Math.min(320, Math.round(w * 8)));
           }
           return prev;
         }
@@ -759,7 +907,7 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
     }
 
     // Immediately recalculate formulas if any value or formula changed
-    if (joined === 'value' || joined === 'value2' || joined === 'formula') {
+    if (isValueAssign) {
       sheets = recalculateSheets(sheets);
     }
   };
@@ -1038,7 +1186,8 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
       private tokens: VbaToken[],
       private lineNum: number,
       private env: Map<string, VbaValue>,
-      private withStack: VbaValue[]
+      private withStack: VbaValue[],
+      private allowTrailingArgs = false
     ) {}
 
     peek(offset = 0): VbaToken | undefined {
@@ -1188,6 +1337,17 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
         let args: VbaValue[] | null = null;
         if (this.peek()?.value === '(') {
           args = this.parseArgList();
+        } else if (
+          this.allowTrailingArgs &&
+          memberTok.value.toLowerCase() === 'merge' &&
+          this.peek() &&
+          this.peek()!.value !== '.'
+        ) {
+          if (this.peek()?.value.toLowerCase() === 'across' && this.peek(1)?.value === ':=') {
+            this.consume();
+            this.consume();
+          }
+          args = [this.parseExpression()];
         }
         // Handle Application.WorksheetFunction or WorksheetFunction.<Fn>
         if (val === '__APPLICATION__' && memberTok.value.toLowerCase() === 'worksheetfunction') {
@@ -1208,6 +1368,10 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
       const args: VbaValue[] = [];
       if (this.peek()?.value !== ')') {
         while (this.pos < this.tokens.length) {
+          if (this.peek()?.value.toLowerCase() === 'across' && this.peek(1)?.value === ':=') {
+            this.consume();
+            this.consume();
+          }
           args.push(this.parseExpression());
           if (this.peek()?.value === ',') {
             this.consume();
@@ -1269,6 +1433,8 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
           'xlleft',
           'xlcenter',
           'xlright',
+          'xltop',
+          'xlbottom',
           'xlup',
           'xldown',
           'xltoleft',
@@ -1333,10 +1499,11 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
     tokens: VbaToken[],
     lineNum: number,
     env: Map<string, VbaValue>,
-    withStack: VbaValue[]
+    withStack: VbaValue[],
+    allowTrailingArgs = false
   ): VbaValue => {
     if (tokens.length === 0) return null;
-    const evaluator = new ExprEvaluator(tokens, lineNum, env, withStack);
+    const evaluator = new ExprEvaluator(tokens, lineNum, env, withStack, allowTrailingArgs);
     return evaluator.parseExpression();
   };
 
@@ -1776,8 +1943,8 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
       return;
     }
 
-    // Expression call (e.g. Range("A1:C1").ClearContents or .Select)
-    evalExpr(stmtToks, lineNum, env, withStack);
+    // Expression call (e.g. Range("A1:C1").Merge, .ClearContents or .Select)
+    evalExpr(stmtToks, lineNum, env, withStack, true);
   };
 
   try {

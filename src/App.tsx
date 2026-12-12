@@ -38,6 +38,10 @@ function cloneSheets(sheets: SheetData[]): SheetData[] {
   return sheets.map((s) => ({
     ...s,
     colWidths: { ...s.colWidths },
+    merges: (s.merges ?? []).map((m) => ({
+      start: { ...m.start },
+      end: { ...m.end },
+    })),
     cells: Object.fromEntries(
       Object.entries(s.cells).map(([k, v]) => [
         k,

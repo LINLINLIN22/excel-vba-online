@@ -8,11 +8,14 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   colIndexToLetter,
   coordToAddress,
+  findMergeContaining,
   formatCellDisplayValue,
   isCoordInRange,
+  isMergeOrigin,
   iterateRangeCoords,
   normalizeRange,
   rangeToAddress,
+  rangesOverlap,
 } from '../spreadsheet/addressing';
 import {
   CellCoord,
@@ -94,18 +97,48 @@ export function SpreadsheetPane({
   }, [activeSheet.cells, selectedRange]);
 
   const handleCellMouseDown = (coord: CellCoord, e: React.MouseEvent) => {
+    const merge = findMergeContaining(activeSheet.merges, coord);
     if (e.shiftKey) {
-      onSelectRange(normalizeRange({ start: selectedRange.start, end: coord }));
+      onSelectRange(
+        normalizeRange({
+          start: selectedRange.start,
+          end: merge ? merge.end : coord,
+        })
+      );
       return;
     }
-    dragAnchorRef.current = coord;
+    const anchor = merge ? merge.start : coord;
+    dragAnchorRef.current = anchor;
     setIsDragging(true);
-    onSelectRange({ start: coord, end: coord });
+    onSelectRange(
+      merge
+        ? { start: { ...merge.start }, end: { ...merge.end } }
+        : { start: coord, end: coord }
+    );
   };
 
   const handleCellMouseEnter = (coord: CellCoord) => {
     if (!isDragging || !dragAnchorRef.current) return;
-    onSelectRange(normalizeRange({ start: dragAnchorRef.current, end: coord }));
+    const merge = findMergeContaining(activeSheet.merges, coord);
+    const anchorMerge = findMergeContaining(activeSheet.merges, dragAnchorRef.current);
+    const nextRange = normalizeRange({
+      start: dragAnchorRef.current,
+      end: merge ? merge.end : coord,
+    });
+    if (anchorMerge) {
+      onSelectRange({
+        start: {
+          row: Math.min(nextRange.start.row, anchorMerge.start.row),
+          col: Math.min(nextRange.start.col, anchorMerge.start.col),
+        },
+        end: {
+          row: Math.max(nextRange.end.row, anchorMerge.end.row),
+          col: Math.max(nextRange.end.col, anchorMerge.end.col),
+        },
+      });
+      return;
+    }
+    onSelectRange(nextRange);
   };
 
   const colLetters = useMemo(
@@ -269,12 +302,24 @@ export function SpreadsheetPane({
                   {colLetters.map((_, cIdx) => {
                     const colNum = cIdx + 1;
                     const coord = { row: rowNum, col: colNum };
+                    const merge = findMergeContaining(activeSheet.merges, coord);
+
+                    if (merge && !isMergeOrigin(merge, coord)) {
+                      return null;
+                    }
+
+                    const colSpan = merge ? merge.end.col - merge.start.col + 1 : 1;
+                    const rowSpan = merge ? merge.end.row - merge.start.row + 1 : 1;
+
                     const addr = coordToAddress(coord);
                     const cell = activeSheet.cells[addr];
                     const style = cell?.style ?? {};
-                    const isActive =
-                      activeCoord.row === rowNum && activeCoord.col === colNum;
-                    const inSelection = isCoordInRange(coord, selectedRange);
+                    const isActive = merge
+                      ? isCoordInRange(activeCoord, merge)
+                      : activeCoord.row === rowNum && activeCoord.col === colNum;
+                    const inSelection = merge
+                      ? rangesOverlap(merge, selectedRange)
+                      : isCoordInRange(coord, selectedRange);
 
                     const rawDisplay = formatCellDisplayValue(
                       cell?.value,
@@ -300,6 +345,8 @@ export function SpreadsheetPane({
                     return (
                       <td
                         key={addr}
+                        colSpan={colSpan > 1 ? colSpan : undefined}
+                        rowSpan={rowSpan > 1 ? rowSpan : undefined}
                         onMouseDown={(e) => handleCellMouseDown(coord, e)}
                         onMouseEnter={() => handleCellMouseEnter(coord)}
                         style={{
@@ -315,6 +362,7 @@ export function SpreadsheetPane({
                           fontFamily: style.fontFamily,
                           fontSize: style.fontSize ? `${style.fontSize}px` : undefined,
                           textAlign: align,
+                          verticalAlign: style.verticalAlign ?? 'middle',
                           whiteSpace: style.wrapText ? 'normal' : 'nowrap',
                           borderColor:
                             style.borderStyle === 'thin'

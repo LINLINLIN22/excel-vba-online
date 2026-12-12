@@ -1,4 +1,5 @@
 export type HorizontalAlign = 'left' | 'center' | 'right';
+export type VerticalAlign = 'top' | 'middle' | 'bottom';
 
 export interface CellStyle {
   backgroundColor?: string;
@@ -9,6 +10,7 @@ export interface CellStyle {
   fontSize?: number;
   fontFamily?: string;
   horizontalAlign?: HorizontalAlign;
+  verticalAlign?: VerticalAlign;
   wrapText?: boolean;
   numberFormat?: string;
   borderColor?: string;
@@ -28,6 +30,7 @@ export interface SheetData {
   cols: number;
   cells: Record<string, CellData>;
   colWidths: Record<number, number>;
+  merges?: CellRange[];
 }
 
 export interface CellCoord {

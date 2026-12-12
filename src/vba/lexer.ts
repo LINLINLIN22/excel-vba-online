@@ -145,6 +145,8 @@ export const VBA_CONSTANTS = new Set([
   'xlleft',
   'xlcenter',
   'xlright',
+  'xltop',
+  'xlbottom',
   'xlup',
   'xldown',
   'xltoleft',

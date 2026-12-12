@@ -95,6 +95,30 @@ export function isCoordInRange(coord: CellCoord, range: CellRange): boolean {
   );
 }
 
+export function rangesOverlap(a: CellRange, b: CellRange): boolean {
+  const na = normalizeRange(a);
+  const nb = normalizeRange(b);
+  return (
+    na.start.row <= nb.end.row &&
+    na.end.row >= nb.start.row &&
+    na.start.col <= nb.end.col &&
+    na.end.col >= nb.start.col
+  );
+}
+
+export function findMergeContaining(
+  merges: CellRange[] | undefined,
+  coord: CellCoord
+): CellRange | undefined {
+  if (!merges || merges.length === 0) return undefined;
+  return merges.find((m) => isCoordInRange(coord, m));
+}
+
+export function isMergeOrigin(merge: CellRange, coord: CellCoord): boolean {
+  const norm = normalizeRange(merge);
+  return coord.row === norm.start.row && coord.col === norm.start.col;
+}
+
 export function formatCellDisplayValue(
   value: string | number | boolean | null | undefined,
   numberFormat?: string

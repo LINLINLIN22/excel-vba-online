@@ -20,6 +20,7 @@ export function createBlankSheet(
       6: 74,
       7: 74,
     },
+    merges: [],
   };
 }
 
@@ -347,6 +348,60 @@ Sub Step3_AddTotal()
     Range("C6").Formula = "=SUM(C2:C4)"
     Range("C6").NumberFormat = "$#,##0"
     Range("A6:C6").Font.Bold = True
+End Sub`,
+    sheets: [createBlankSheet('Sheet1')],
+  },
+  {
+    id: 'merged-report-layout',
+    title: '合併儲存格與報表排版',
+    category: '空白起手',
+    difficulty: '初階',
+    description:
+      '示範使用 .Merge、.VerticalAlignment、.HorizontalAlignment 與 .MergeCells 打造跨欄主標題與跨列分類標籤。',
+    tipTitle: '合併儲存格語法提示',
+    tipBody:
+      '支援 Range("A1:D1").Merge、.Merge True（逐列橫向合併）、.MergeCells = True / False、.UnMerge 以及 .MergeArea。',
+    selectedRange: { start: { row: 1, col: 1 }, end: { row: 1, col: 1 } },
+    code: `Sub BuildMergedReport()
+    ' 1. 跨欄合併主標題 (A1:D1)
+    With Range("A1:D1")
+        .Merge
+        .Value = "2026 Q4 Sales Summary"
+        .Interior.Color = RGB(33, 115, 70)
+        .Font.Color = RGB(255, 255, 255)
+        .Font.Bold = True
+        .Font.Size = 13
+        .HorizontalAlignment = xlCenter
+        .VerticalAlignment = xlCenter
+    End With
+
+    ' 2. 建立欄位標題
+    Range("A2").Value = "Region": Range("B2").Value = "Product": Range("C2").Value = "Units": Range("D2").Value = "Revenue"
+    Range("A2:D2").Font.Bold = True
+    Range("A2:D2").Interior.Color = RGB(232, 244, 237)
+
+    ' 3. 跨列合併分類欄位 (A3:A4 與 A5:A6)
+    Range("A3:A4").Merge
+    Range("A3").Value = "North"
+    Range("A3").HorizontalAlignment = xlCenter
+    Range("A3").VerticalAlignment = xlCenter
+    Range("B3").Value = "Notebook": Range("C3").Value = 20: Range("D3").Value = 400
+    Range("B4").Value = "Desk lamp": Range("C4").Value = 12: Range("D4").Value = 360
+
+    Range("A5:A6").Merge
+    Range("A5").Value = "South"
+    Range("A5").HorizontalAlignment = xlCenter
+    Range("A5").VerticalAlignment = xlCenter
+    Range("B5").Value = "Planner": Range("C5").Value = 30: Range("D5").Value = 450
+    Range("B6").Value = "Keyboard": Range("C6").Value = 8: Range("D6").Value = 960
+
+    Range("D3:D7").NumberFormat = "$#,##0"
+    Range("A7:C7").Merge
+    Range("A7").Value = "Total Revenue"
+    Range("A7").HorizontalAlignment = xlRight
+    Range("D7").Formula = "=SUM(D3:D6)"
+    Range("A7:D7").Font.Bold = True
+    Range("A1:D7").Borders.LineStyle = xlContinuous
 End Sub`,
     sheets: [createBlankSheet('Sheet1')],
   },
