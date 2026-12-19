@@ -4,7 +4,8 @@ import { ExamplesView } from './components/ExamplesView';
 import { LearnView } from './components/LearnView';
 import { QuickGuideModal } from './components/QuickGuideModal';
 import { SpreadsheetPane } from './components/SpreadsheetPane';
-import { ActiveTab, TopBar } from './components/TopBar';
+import { TopBar, ActiveTab } from './components/TopBar';
+import { VbaDiffView } from './components/VbaDiffView';
 import { VbaEditorPane } from './components/VbaEditorPane';
 import { createBlankSheet, EXAMPLE_PRESETS } from './data/examples';
 import {
@@ -272,6 +273,8 @@ export default function App() {
         activeSheetId,
         selectedRange,
         cursorLine: targetLine,
+        modules,
+        activeModuleId,
       });
 
       setExecutionResult(output.result);
@@ -585,6 +588,10 @@ export default function App() {
               handleLoadPreset(preset, customCode)
             }
           />
+        )}
+
+        {activeTab === 'diff' && (
+          <VbaDiffView onBackToPlayground={() => setActiveTab('playground')} />
         )}
       </main>
 

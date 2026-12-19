@@ -1,6 +1,6 @@
-import { ArrowUpRight, Moon, Sun } from 'lucide-react';
+import { ArrowUpRight, GitCompareArrows, Moon, Sun } from 'lucide-react';
 
-export type ActiveTab = 'playground' | 'examples' | 'learn';
+export type ActiveTab = 'playground' | 'examples' | 'learn' | 'diff';
 
 interface TopBarProps {
   activeTab: ActiveTab;
@@ -72,8 +72,8 @@ export function TopBar({
         </nav>
 
         {/* Right Utility Controls */}
-        <div className="flex items-center gap-3 shrink-0">
-          <div className="hidden lg:flex items-center gap-2 text-xs text-[#526359] dark:text-[#8FA699] whitespace-nowrap">
+        <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+          <div className="hidden xl:flex items-center gap-2 text-xs text-[#526359] dark:text-[#8FA699] whitespace-nowrap mr-1">
             <span
               aria-hidden="true"
               className="w-2 h-2 rounded-full bg-[#1B8750] dark:bg-[#39A96B]"
@@ -83,8 +83,22 @@ export function TopBar({
 
           <button
             type="button"
+            onClick={() => onChangeTab('diff')}
+            aria-current={activeTab === 'diff' ? 'page' : undefined}
+            className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#157347] ${
+              activeTab === 'diff'
+                ? 'border-[#157347] dark:border-[#39A96B] bg-[#EAF7EF] dark:bg-[#163122] text-[#157347] dark:text-[#6EE7A0]'
+                : 'border-[#DCE5DF] dark:border-[#243B2E] bg-[#F4F7F5] dark:bg-[#172A20] text-[#1D2D24] dark:text-[#DCE9E1] hover:bg-[#E9F0EC] dark:hover:bg-[#1E3529]'
+            }`}
+          >
+            <GitCompareArrows className="w-3.5 h-3.5 opacity-80" />
+            <span>VBA 差異</span>
+          </button>
+
+          <button
+            type="button"
             onClick={onOpenQuickGuide}
-            className="hidden sm:inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-[#DCE5DF] dark:border-[#243B2E] bg-[#F4F7F5] dark:bg-[#172A20] text-[#1D2D24] dark:text-[#DCE9E1] hover:bg-[#E9F0EC] dark:hover:bg-[#1E3529] transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#157347]"
+            className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-[#DCE5DF] dark:border-[#243B2E] bg-[#F4F7F5] dark:bg-[#172A20] text-[#1D2D24] dark:text-[#DCE9E1] hover:bg-[#E9F0EC] dark:hover:bg-[#1E3529] transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#157347]"
           >
             <span>Quick guide</span>
             <ArrowUpRight className="w-3.5 h-3.5 opacity-75" />

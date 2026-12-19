@@ -20,6 +20,7 @@ import {
   ExecutionResult,
   HorizontalAlign,
   SheetData,
+  VbaModule,
   VerticalAlign,
 } from '../types/workbook';
 import { tokenizeVbaLine, VbaToken } from './lexer';
@@ -42,6 +43,23 @@ interface SubProxy {
   subName: 'interior' | 'font' | 'borders';
 }
 
+interface ErrRef {
+  kind: 'err';
+}
+
+interface ModuleRef {
+  kind: 'module';
+  moduleKey: string;
+  displayName: string;
+}
+
+interface VarSlot {
+  value: VbaValue;
+  isConst: boolean;
+  visibility: 'public' | 'private';
+  displayName: string;
+}
+
 type VbaValue =
   | string
   | number
@@ -51,17 +69,34 @@ type VbaValue =
   | RangeRef
   | SheetRef
   | SubProxy
+  | ErrRef
+  | ModuleRef
   | VbaValue[];
 
 interface ProcedureDef {
   name: string;
   displayName: string;
   kind: 'sub' | 'function';
+  visibility: 'public' | 'private';
+  moduleKey: string;
+  moduleName: string;
+  moduleDisplayName: string;
+  lines: ExecLine[];
   params: string[];
   startLine: number; // index in lines[]
   endLine: number;
   headerLineNum: number; // 1-based inclusive
   endLineNum: number; // 1-based inclusive
+}
+
+interface ParsedModule {
+  key: string;
+  name: string; // e.g. Module1.bas
+  displayName: string; // e.g. Module1
+  lines: ExecLine[];
+  procedures: Map<string, ProcedureDef>;
+  subList: ProcedureDef[];
+  moduleVars: Map<string, VarSlot>;
 }
 
 export interface VbaSubRange {
@@ -74,7 +109,11 @@ export interface VbaSubRange {
 class VbaRuntimeError extends Error {
   constructor(
     message: string,
-    public line: number
+    public line: number,
+    public errNumber?: number,
+    public source?: string,
+    public moduleKey?: string,
+    public moduleName?: string
   ) {
     super(message);
   }
@@ -82,6 +121,26 @@ class VbaRuntimeError extends Error {
 
 class ExitSignal {
   constructor(public kind: 'sub' | 'function' | 'for' | 'do') {}
+}
+
+class ErrorGoToSignal {
+  constructor(public label: string) {}
+}
+
+class ResumeSignal {
+  constructor(
+    public mode: 'current' | 'next' | 'label',
+    public label?: string,
+    public lineNum = 1
+  ) {}
+}
+
+interface ProcErrorState {
+  mode: 'default' | 'resume_next' | 'goto';
+  label?: string;
+  inHandler: boolean;
+  lastErrorLineIdx: number;
+  lastErrorNextIdx: number;
 }
 
 interface ExecLine {
@@ -95,6 +154,8 @@ export interface RunMacroInput {
   activeSheetId: string;
   selectedRange: CellRange;
   cursorLine?: number;
+  modules?: VbaModule[];
+  activeModuleId?: string;
 }
 
 export interface RunMacroOutput {
@@ -105,6 +166,54 @@ export interface RunMacroOutput {
 }
 
 const MAX_STEPS = 50000;
+
+function normalizeModuleKey(name: string): string {
+  return name.trim().replace(/\.(bas|cls|frm)$/i, '').toLowerCase();
+}
+
+function getModuleDisplayName(name: string): string {
+  return name.trim().replace(/\.(bas|cls|frm)$/i, '') || 'Module1';
+}
+
+function parseDeclVarEntries(
+  tokens: VbaToken[]
+): Array<{ name: string; displayName: string; initTokens: VbaToken[] | null }> {
+  // Strip leading Dim / Public / Private / Global / Const
+  let startIdx = 1;
+  if (
+    tokens[0] &&
+    ['public', 'private', 'global'].includes(tokens[0].value.toLowerCase()) &&
+    tokens[1]?.value.toLowerCase() === 'const'
+  ) {
+    startIdx = 2;
+  }
+
+  const entries: Array<{ name: string; displayName: string; initTokens: VbaToken[] | null }> = [];
+  let segStart = startIdx;
+  let depth = 0;
+
+  for (let i = startIdx; i <= tokens.length; i++) {
+    const isEnd = i === tokens.length;
+    if (!isEnd) {
+      if (tokens[i].value === '(') depth++;
+      else if (tokens[i].value === ')') depth--;
+    }
+    if (isEnd || (tokens[i].value === ',' && depth === 0)) {
+      const slice = tokens.slice(segStart, i);
+      if (slice.length > 0 && slice[0].value !== '.') {
+        const varTok = slice[0];
+        const eqIdx = findTopLevelToken(slice, '=');
+        entries.push({
+          name: varTok.value.toLowerCase(),
+          displayName: varTok.value,
+          initTokens: eqIdx !== -1 ? slice.slice(eqIdx + 1) : null,
+        });
+      }
+      segStart = i + 1;
+    }
+  }
+  return entries;
+}
 
 export function extractSubProcedures(code: string): VbaSubRange[] {
   const rawLines = code.split('\n');
@@ -221,79 +330,168 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
     };
   }
 
-  // 2. Parse procedures
-  const rawLines = input.code.split('\n');
-  const parsedLines: ExecLine[] = rawLines.map((raw, idx) => ({
-    lineNum: idx + 1,
-    tokens: tokenizeVbaLine(raw, idx + 1).filter(
-      (t) => t.type !== 'whitespace' && t.type !== 'comment'
-    ),
-  }));
+  // 2. Parse all modules (active module + sibling .bas modules for cross-module calls & globals)
+  const sourceModules: Array<{ id: string; name: string; code: string; isActive: boolean }> =
+    input.modules && input.modules.length > 0
+      ? input.modules.map((m) => {
+          const isActive = input.activeModuleId
+            ? m.id === input.activeModuleId
+            : m.id === input.modules![0].id;
+          return {
+            id: m.id,
+            name: m.name,
+            code: isActive ? input.code : m.code,
+            isActive,
+          };
+        })
+      : [{ id: 'mod-1', name: 'Module1.bas', code: input.code, isActive: true }];
 
-  const procedures = new Map<string, ProcedureDef>();
-  const subList: ProcedureDef[] = [];
-  let currentProc: ProcedureDef | null = null;
+  const modulesByKey = new Map<string, ParsedModule>();
+  const publicVars = new Map<string, VarSlot>();
+  const pendingConstInits: Array<{
+    mod: ParsedModule;
+    slot: VarSlot;
+    initTokens: VbaToken[];
+    lineNum: number;
+  }> = [];
 
-  for (let i = 0; i < parsedLines.length; i++) {
-    const toks = parsedLines[i].tokens;
-    if (toks.length === 0) continue;
-    const w0 = toks[0].value.toLowerCase();
-    const w1 = toks[1]?.value.toLowerCase() ?? '';
+  for (const src of sourceModules) {
+    const rawLines = src.code.split('\n');
+    const modLines: ExecLine[] = rawLines.map((raw, idx) => ({
+      lineNum: idx + 1,
+      tokens: tokenizeVbaLine(raw, idx + 1).filter(
+        (t) => t.type !== 'whitespace' && t.type !== 'comment'
+      ),
+    }));
 
-    const isDecl =
-      w0 === 'sub' ||
-      w0 === 'function' ||
-      ((w0 === 'public' || w0 === 'private') && (w1 === 'sub' || w1 === 'function'));
+    const modKey = normalizeModuleKey(src.name);
+    const modDisplayName = getModuleDisplayName(src.name);
+    const mod: ParsedModule = {
+      key: modKey,
+      name: src.name,
+      displayName: modDisplayName,
+      lines: modLines,
+      procedures: new Map(),
+      subList: [],
+      moduleVars: new Map(),
+    };
 
-    if (isDecl) {
-      const idx = w0 === 'public' || w0 === 'private' ? 1 : 0;
-      const kind = toks[idx].value.toLowerCase() as 'sub' | 'function';
-      const nameTok = toks[idx + 1];
-      if (!nameTok) {
-        return makeErrorResult(input, startTime, parsedLines[i].lineNum, `Expected procedure name after ${kind}.`);
-      }
-      const params: string[] = [];
-      const openIdx = toks.findIndex((t) => t.value === '(');
-      const closeIdx = toks.findIndex((t) => t.value === ')');
-      if (openIdx !== -1 && closeIdx > openIdx + 1) {
-        let p = openIdx + 1;
-        while (p < closeIdx) {
-          const val = toks[p].value.toLowerCase();
-          if (val === 'byval' || val === 'byref') {
+    let currentProc: ProcedureDef | null = null;
+
+    for (let i = 0; i < modLines.length; i++) {
+      const toks = modLines[i].tokens;
+      if (toks.length === 0) continue;
+      const w0 = toks[0].value.toLowerCase();
+      const w1 = toks[1]?.value.toLowerCase() ?? '';
+
+      const isDecl =
+        w0 === 'sub' ||
+        w0 === 'function' ||
+        ((w0 === 'public' || w0 === 'private') && (w1 === 'sub' || w1 === 'function'));
+
+      if (isDecl) {
+        const visibility: 'public' | 'private' = w0 === 'private' ? 'private' : 'public';
+        const idx = w0 === 'public' || w0 === 'private' ? 1 : 0;
+        const kind = toks[idx].value.toLowerCase() as 'sub' | 'function';
+        const nameTok = toks[idx + 1];
+        if (!nameTok) {
+          if (src.isActive) {
+            return makeErrorResult(input, startTime, modLines[i].lineNum, `Expected procedure name after ${kind}.`);
+          }
+          continue;
+        }
+        const params: string[] = [];
+        const openIdx = toks.findIndex((t) => t.value === '(');
+        const closeIdx = toks.findIndex((t) => t.value === ')');
+        if (openIdx !== -1 && closeIdx > openIdx + 1) {
+          let p = openIdx + 1;
+          while (p < closeIdx) {
+            const val = toks[p].value.toLowerCase();
+            if (val === 'byval' || val === 'byref') {
+              p++;
+              continue;
+            }
+            if (toks[p].type === 'ident' || toks[p].type === 'keyword') {
+              params.push(toks[p].value.toLowerCase());
+              while (p < closeIdx && toks[p].value !== ',') p++;
+            }
             p++;
-            continue;
           }
-          if (toks[p].type === 'ident' || toks[p].type === 'keyword') {
-            params.push(toks[p].value.toLowerCase());
-            // skip "As Type" and comma
-            while (p < closeIdx && toks[p].value !== ',') p++;
+        }
+        currentProc = {
+          name: nameTok.value.toLowerCase(),
+          displayName: nameTok.value,
+          kind,
+          visibility,
+          moduleKey: modKey,
+          moduleName: src.name,
+          moduleDisplayName: modDisplayName,
+          lines: modLines,
+          params,
+          startLine: i + 1,
+          endLine: modLines.length - 1,
+          headerLineNum: modLines[i].lineNum,
+          endLineNum: modLines[modLines.length - 1]?.lineNum ?? modLines[i].lineNum,
+        };
+        if (kind === 'sub') {
+          mod.subList.push(currentProc);
+        }
+        mod.procedures.set(currentProc.name, currentProc);
+        continue;
+      }
+
+      if (currentProc && w0 === 'end' && (w1 === 'sub' || w1 === 'function')) {
+        currentProc.endLine = i - 1;
+        currentProc.endLineNum = modLines[i].lineNum;
+        currentProc = null;
+        continue;
+      }
+
+      // Module-level variable & constant declarations (outside Sub / Function)
+      if (!currentProc) {
+        const isConst =
+          w0 === 'const' ||
+          ((w0 === 'public' || w0 === 'private' || w0 === 'global') && w1 === 'const');
+        const isVarDecl =
+          isConst || w0 === 'public' || w0 === 'global' || w0 === 'private' || w0 === 'dim';
+        if (isVarDecl) {
+          const visibility: 'public' | 'private' =
+            w0 === 'public' || w0 === 'global' ? 'public' : 'private';
+          const entries = parseDeclVarEntries(toks);
+          for (const entry of entries) {
+            const slot: VarSlot = {
+              value: null,
+              isConst,
+              visibility,
+              displayName: entry.displayName,
+            };
+            mod.moduleVars.set(entry.name, slot);
+            if (visibility === 'public' && !publicVars.has(entry.name)) {
+              publicVars.set(entry.name, slot);
+            }
+            if (entry.initTokens && entry.initTokens.length > 0) {
+              pendingConstInits.push({
+                mod,
+                slot,
+                initTokens: entry.initTokens,
+                lineNum: modLines[i].lineNum,
+              });
+            }
           }
-          p++;
         }
       }
-      currentProc = {
-        name: nameTok.value.toLowerCase(),
-        displayName: nameTok.value,
-        kind,
-        params,
-        startLine: i + 1,
-        endLine: parsedLines.length - 1,
-        headerLineNum: parsedLines[i].lineNum,
-        endLineNum: parsedLines[parsedLines.length - 1]?.lineNum ?? parsedLines[i].lineNum,
-      };
-      if (kind === 'sub') {
-        subList.push(currentProc);
-      }
-      procedures.set(currentProc.name, currentProc);
-      continue;
     }
 
-    if (currentProc && w0 === 'end' && (w1 === 'sub' || w1 === 'function')) {
-      currentProc.endLine = i - 1;
-      currentProc.endLineNum = parsedLines[i].lineNum;
-      currentProc = null;
-    }
+    modulesByKey.set(modKey, mod);
   }
+
+  const activeMod =
+    sourceModules
+      .filter((s) => s.isActive)
+      .map((s) => modulesByKey.get(normalizeModuleKey(s.name)))[0] ??
+    modulesByKey.values().next().value!;
+
+  const subList = activeMod.subList;
 
   if (subList.length === 0) {
     return makeErrorResult(
@@ -335,6 +533,95 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
   const logs: ExecutionLogEntry[] = [];
   const changedCells = new Set<string>();
   let stepCount = 0;
+  let currentModuleKey = activeMod.key;
+
+  const resolveProcedure = (name: string, callerModKey: string): ProcedureDef | null => {
+    const lower = name.toLowerCase();
+    const localMod = modulesByKey.get(callerModKey);
+    const localHit = localMod?.procedures.get(lower);
+    if (localHit) return localHit;
+
+    let privateMatch: ProcedureDef | null = null;
+    for (const mod of modulesByKey.values()) {
+      if (mod.key === callerModKey) continue;
+      const found = mod.procedures.get(lower);
+      if (found) {
+        if (found.visibility === 'public') return found;
+        privateMatch = found;
+      }
+    }
+    if (privateMatch) {
+      throw new VbaRuntimeError(
+        `Cannot call Private ${privateMatch.kind === 'sub' ? 'Sub' : 'Function'} "${privateMatch.displayName}" in ${privateMatch.moduleDisplayName}.`,
+        1
+      );
+    }
+    return null;
+  };
+
+  const resolveVarSlot = (name: string, modKey: string): VarSlot | null => {
+    const mod = modulesByKey.get(modKey);
+    const localModSlot = mod?.moduleVars.get(name);
+    if (localModSlot) return localModSlot;
+    return publicVars.get(name) ?? null;
+  };
+
+  const readVar = (name: string, env: Map<string, VbaValue>): VbaValue => {
+    if (env.has(name)) return env.get(name);
+    const slot = resolveVarSlot(name, currentModuleKey);
+    if (slot) return slot.value;
+    return null;
+  };
+
+  const writeVar = (
+    name: string,
+    val: VbaValue,
+    env: Map<string, VbaValue>,
+    lineNum: number
+  ) => {
+    if (env.has(name)) {
+      env.set(name, val);
+      return;
+    }
+    const slot = resolveVarSlot(name, currentModuleKey);
+    if (slot) {
+      if (slot.isConst) {
+        throw new VbaRuntimeError(`Assignment to constant "${slot.displayName}" not permitted.`, lineNum);
+      }
+      slot.value = val;
+      return;
+    }
+    env.set(name, val);
+  };
+
+  const errState = {
+    number: 0,
+    description: '',
+    source: 'VBAProject',
+  };
+
+  const clearErr = () => {
+    errState.number = 0;
+    errState.description = '';
+    errState.source = 'VBAProject';
+  };
+
+  const mapRuntimeErrorNumber = (msg: string): number => {
+    const lower = msg.toLowerCase();
+    if (lower.includes('division by zero')) return 11;
+    if (lower.includes('subscript out of range')) return 9;
+    if (lower.includes('type mismatch')) return 13;
+    if (lower.includes('object required')) return 424;
+    if (lower.includes('resume without error')) return 20;
+    if (lower.includes('label not defined') || lower.includes('is not defined')) return 35;
+    return 1004;
+  };
+
+  const setErr = (err: VbaRuntimeError, fallbackSource: string) => {
+    errState.number = err.errNumber ?? mapRuntimeErrorNumber(err.message);
+    errState.description = err.message;
+    errState.source = err.source ?? fallbackSource;
+  };
 
   const getActiveSheet = (): SheetData => {
     return sheets.find((s) => s.id === activeSheetId) ?? sheets[0];
@@ -435,6 +722,59 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
 
     // Debug.Print is handled as statement; WorksheetFunction
     if (target && typeof target === 'object' && !Array.isArray(target)) {
+      if (target.kind === 'err') {
+        if (p === 'number') return errState.number;
+        if (p === 'description') return errState.description;
+        if (p === 'source') return errState.source;
+        if (p === 'clear') {
+          clearErr();
+          return null;
+        }
+        if (p === 'raise') {
+          const raiseNum = Math.trunc(toNumber(args?.[0] ?? 1004));
+          const raiseSrc =
+            args?.[1] !== undefined && args?.[1] !== null && toStr(args[1]) !== ''
+              ? toStr(args[1])
+              : 'VBAProject';
+          const raiseDesc =
+            args?.[2] !== undefined && args?.[2] !== null && toStr(args[2]) !== ''
+              ? toStr(args[2])
+              : `Run-time error '${raiseNum}'`;
+          throw new VbaRuntimeError(raiseDesc, lineNum, raiseNum, raiseSrc);
+        }
+      }
+
+      if (target.kind === 'module') {
+        const mod = modulesByKey.get(target.moduleKey);
+        if (!mod) {
+          throw new VbaRuntimeError(`Module "${target.displayName}" not found.`, lineNum);
+        }
+        const proc = mod.procedures.get(p);
+        if (proc) {
+          if (proc.visibility === 'private' && proc.moduleKey !== currentModuleKey) {
+            throw new VbaRuntimeError(
+              `Cannot call Private ${proc.kind === 'sub' ? 'Sub' : 'Function'} "${proc.displayName}" in ${mod.displayName}.`,
+              lineNum
+            );
+          }
+          return runProcedure(proc, args ?? []);
+        }
+        const slot = mod.moduleVars.get(p);
+        if (slot) {
+          if (slot.visibility === 'private' && mod.key !== currentModuleKey) {
+            throw new VbaRuntimeError(
+              `Variable "${slot.displayName}" is Private in ${mod.displayName}.`,
+              lineNum
+            );
+          }
+          return slot.value;
+        }
+        throw new VbaRuntimeError(
+          `Member "${prop}" not found in module "${mod.displayName}".`,
+          lineNum
+        );
+      }
+
       if (target.kind === 'sheet') {
         const sheet = getSheetByNameOrIndex(target.sheetName, lineNum);
         if (p === 'range') {
@@ -738,6 +1078,52 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
 
     let rangeTarget: RangeRef | null = null;
     let normalizedPath = propPath.map((s) => s.toLowerCase());
+
+    if (target.kind === 'err') {
+      const errProp = normalizedPath.join('.');
+      if (errProp === 'number') {
+        errState.number = Math.trunc(toNumber(value));
+        return;
+      }
+      if (errProp === 'description') {
+        errState.description = toStr(value);
+        return;
+      }
+      if (errProp === 'source') {
+        errState.source = toStr(value);
+        return;
+      }
+      throw new VbaRuntimeError(`Cannot assign ".${propPath.join('.')}" on Err.`, lineNum);
+    }
+
+    if (target.kind === 'module') {
+      const mod = modulesByKey.get(target.moduleKey);
+      if (!mod) {
+        throw new VbaRuntimeError(`Module "${target.displayName}" not found.`, lineNum);
+      }
+      const varKey = normalizedPath.join('.');
+      const slot = mod.moduleVars.get(varKey);
+      if (!slot) {
+        throw new VbaRuntimeError(
+          `Variable "${propPath.join('.')}" not found in module "${mod.displayName}".`,
+          lineNum
+        );
+      }
+      if (slot.visibility === 'private' && mod.key !== currentModuleKey) {
+        throw new VbaRuntimeError(
+          `Variable "${slot.displayName}" is Private in ${mod.displayName}.`,
+          lineNum
+        );
+      }
+      if (slot.isConst) {
+        throw new VbaRuntimeError(
+          `Assignment to constant "${slot.displayName}" not permitted.`,
+          lineNum
+        );
+      }
+      slot.value = value;
+      return;
+    }
 
     if (target.kind === 'sheet') {
       const sheet = getSheetByNameOrIndex(target.sheetName, lineNum);
@@ -1368,6 +1754,11 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
       const args: VbaValue[] = [];
       if (this.peek()?.value !== ')') {
         while (this.pos < this.tokens.length) {
+          if (this.peek()?.value === ',') {
+            args.push(null);
+            this.consume();
+            continue;
+          }
           if (this.peek()?.value.toLowerCase() === 'across' && this.peek(1)?.value === ':=') {
             this.consume();
             this.consume();
@@ -1420,6 +1811,7 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
       if (lower === 'nothing' || lower === 'empty' || lower === 'null') return null;
       if (lower === 'vbcrlf' || lower === 'vbnewline') return '\n';
       if (lower === 'vbtab') return '\t';
+      if (lower === 'vbobjecterror') return -2147221504;
       if (
         [
           'vbred',
@@ -1446,6 +1838,9 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
         return lower;
       }
 
+      if (lower === 'err') {
+        return { kind: 'err' };
+      }
       if (lower === 'activesheet') {
         return { kind: 'sheet', sheetName: getActiveSheet().name };
       }
@@ -1465,11 +1860,11 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
       // Call or array indexing
       if (this.peek()?.value === '(') {
         const args = this.parseArgList();
-        const userProc = procedures.get(lower);
+        const userProc = resolveProcedure(lower, currentModuleKey);
         if (userProc) {
           return runProcedure(userProc, args);
         }
-        const envVal = this.env.get(lower);
+        const envVal = readVar(lower, this.env);
         if (Array.isArray(envVal)) {
           const idx = Math.trunc(toNumber(args[0] ?? 0));
           return envVal[idx] ?? null;
@@ -1487,11 +1882,16 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
         return evalBuiltinCall(lower, [], this.lineNum);
       }
 
-      if (this.env.has(lower)) {
-        return this.env.get(lower);
+      const modTarget = modulesByKey.get(lower);
+      if (modTarget && this.peek()?.value === '.') {
+        return {
+          kind: 'module',
+          moduleKey: modTarget.key,
+          displayName: modTarget.displayName,
+        };
       }
 
-      return null;
+      return readVar(lower, this.env);
     }
   }
 
@@ -1517,10 +1917,10 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
   ) => {
     const val = evalExpr(rhsTokens, lineNum, env, withStack);
 
-    // Simple variable: x = expr
+    // Simple variable: x = expr (updates local, module-level, or global variable)
     if (lhsTokens.length === 1 && lhsTokens[0].value !== '.') {
       const varName = lhsTokens[0].value.toLowerCase();
-      env.set(varName, val);
+      writeVar(varName, val, env, lineNum);
       return;
     }
 
@@ -1569,7 +1969,13 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
 
     // Otherwise evaluate base before first property that isn't Sheets/Range/Cells/Offset/etc.
     const segments = splitByDotsAtTopLevel(lhsTokens);
-    let base: VbaValue = evalExpr(segments[0], lineNum, env, withStack);
+    const firstMod =
+      segments.length >= 2 && segments[0].length === 1
+        ? modulesByKey.get(segments[0][0].value.toLowerCase())
+        : undefined;
+    let base: VbaValue = firstMod
+      ? { kind: 'module', moduleKey: firstMod.key, displayName: firstMod.displayName }
+      : evalExpr(segments[0], lineNum, env, withStack);
     let idx = 1;
     while (idx < segments.length - 1) {
       const seg = segments[idx];
@@ -1610,7 +2016,69 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
     return args;
   };
 
+  const isLabelPrefix = (tokens: VbaToken[], modKey: string): boolean => {
+    if (tokens.length < 2 || tokens[1].value !== ':') return false;
+    const t0 = tokens[0];
+    if (t0.type !== 'ident' && t0.type !== 'keyword' && t0.type !== 'builtin') return false;
+    const w0 = t0.value.toLowerCase();
+    const nonLabels = new Set([
+      'exit',
+      'debug',
+      'msgbox',
+      'next',
+      'loop',
+      'else',
+      'endif',
+      'resume',
+      'end',
+    ]);
+    if (nonLabels.has(w0)) return false;
+    const mod = modulesByKey.get(modKey);
+    if (mod?.procedures.has(w0)) return false;
+    return !resolveProcedureSafe(w0, modKey);
+  };
+
+  const resolveProcedureSafe = (name: string, modKey: string): boolean => {
+    try {
+      return resolveProcedure(name, modKey) !== null;
+    } catch {
+      return false;
+    }
+  };
+
+  const collectProcedureLabels = (proc: ProcedureDef): Map<string, number> => {
+    const labelMap = new Map<string, number>();
+    let depth = 0;
+    for (let i = proc.startLine; i <= proc.endLine; i++) {
+      const toks = proc.lines[i].tokens;
+      if (toks.length === 0) continue;
+      const w0 = toks[0].value.toLowerCase();
+      const w1 = toks[1]?.value.toLowerCase() ?? '';
+
+      if (depth === 0 && isLabelPrefix(toks, proc.moduleKey)) {
+        labelMap.set(w0, i);
+      }
+
+      if (w0 === 'with' || w0 === 'for' || w0 === 'do' || (w0 === 'select' && w1 === 'case')) {
+        depth++;
+      } else if (w0 === 'if') {
+        const thenIdx = toks.findIndex((t) => t.value.toLowerCase() === 'then');
+        if (thenIdx === toks.length - 1) depth++;
+      } else if (
+        w0 === 'next' ||
+        w0 === 'loop' ||
+        w0 === 'endif' ||
+        (w0 === 'end' && (w1 === 'with' || w1 === 'if' || w1 === 'select'))
+      ) {
+        depth = Math.max(0, depth - 1);
+      }
+    }
+    return labelMap;
+  };
+
   const runProcedure = (proc: ProcedureDef, args: VbaValue[]): VbaValue => {
+    const prevModuleKey = currentModuleKey;
+    currentModuleKey = proc.moduleKey;
     const env = new Map<string, VbaValue>();
     proc.params.forEach((p, idx) => {
       env.set(p, args[idx] ?? null);
@@ -1620,24 +2088,115 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
     }
 
     const withStack: VbaValue[] = [];
+    const labels = collectProcedureLabels(proc);
+    const errCtx: ProcErrorState = {
+      mode: 'default',
+      inHandler: false,
+      lastErrorLineIdx: -1,
+      lastErrorNextIdx: -1,
+    };
+    const procSourceName =
+      proc.moduleKey === activeMod.key
+        ? proc.displayName
+        : `${proc.moduleDisplayName}.${proc.displayName}`;
+
     try {
-      executeBlock(proc.startLine, proc.endLine, env, withStack);
-    } catch (sig) {
-      if (sig instanceof ExitSignal && (sig.kind === 'sub' || sig.kind === 'function')) {
-        // Normal exit
-      } else {
-        throw sig;
+      let startExecIdx = proc.startLine;
+      while (startExecIdx <= proc.endLine) {
+        try {
+          executeBlock(
+            proc.lines,
+            startExecIdx,
+            proc.endLine,
+            env,
+            withStack,
+            errCtx,
+            procSourceName,
+            proc.moduleKey,
+            proc.moduleName,
+            0
+          );
+          break;
+        } catch (sig) {
+          if (sig instanceof ErrorGoToSignal) {
+            const targetIdx = labels.get(sig.label);
+            if (targetIdx === undefined) {
+              const errLine =
+                errCtx.lastErrorLineIdx >= 0
+                  ? proc.lines[errCtx.lastErrorLineIdx].lineNum
+                  : proc.headerLineNum;
+              throw new VbaRuntimeError(
+                `Label not defined: "${sig.label}".`,
+                errLine,
+                35,
+                procSourceName,
+                proc.moduleKey,
+                proc.moduleName
+              );
+            }
+            startExecIdx = targetIdx;
+            continue;
+          }
+          if (sig instanceof ResumeSignal) {
+            if (!errCtx.inHandler && errCtx.lastErrorLineIdx < 0) {
+              throw new VbaRuntimeError(
+                'Resume without error.',
+                sig.lineNum,
+                20,
+                procSourceName,
+                proc.moduleKey,
+                proc.moduleName
+              );
+            }
+            errCtx.inHandler = false;
+            clearErr();
+            if (sig.mode === 'current') {
+              startExecIdx = Math.max(proc.startLine, errCtx.lastErrorLineIdx);
+            } else if (sig.mode === 'next') {
+              startExecIdx =
+                errCtx.lastErrorNextIdx >= 0
+                  ? errCtx.lastErrorNextIdx
+                  : errCtx.lastErrorLineIdx + 1;
+            } else if (sig.mode === 'label' && sig.label) {
+              const targetIdx = labels.get(sig.label);
+              if (targetIdx === undefined) {
+                throw new VbaRuntimeError(
+                  `Label not defined: "${sig.label}".`,
+                  sig.lineNum,
+                  35,
+                  procSourceName,
+                  proc.moduleKey,
+                  proc.moduleName
+                );
+              }
+              startExecIdx = targetIdx;
+            }
+            continue;
+          }
+          if (sig instanceof ExitSignal && (sig.kind === 'sub' || sig.kind === 'function')) {
+            break;
+          }
+          throw sig;
+        }
       }
+    } finally {
+      currentModuleKey = prevModuleKey;
     }
 
     return proc.kind === 'function' ? env.get(proc.name) : null;
   };
 
   const executeBlock = (
+    procLines: ExecLine[],
     startIdx: number,
     endIdx: number,
     env: Map<string, VbaValue>,
-    withStack: VbaValue[]
+    withStack: VbaValue[],
+    errCtx: ProcErrorState,
+    procName: string,
+    modKey: string,
+    modName: string,
+    blockDepth: number
   ) => {
     let i = startIdx;
     while (i <= endIdx) {
@@ -1645,11 +2204,23 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
       if (stepCount > MAX_STEPS) {
         throw new VbaRuntimeError(
           `Execution halted after ${MAX_STEPS.toLocaleString()} steps to prevent an infinite loop.`,
-          parsedLines[i].lineNum
+          procLines[i].lineNum,
+          undefined,
+          procName,
+          modKey,
+          modName
         );
       }
 
-      const { lineNum, tokens } = parsedLines[i];
+      const rawLineTokens = procLines[i].tokens;
+      const lineNum = procLines[i].lineNum;
+      if (rawLineTokens.length === 0) {
+        i++;
+        continue;
+      }
+
+      // Skip leading label prefix ("ErrHandler:") if present
+      const tokens = isLabelPrefix(rawLineTokens, modKey) ? rawLineTokens.slice(2) : rawLineTokens;
       if (tokens.length === 0) {
         i++;
         continue;
@@ -1657,240 +2228,370 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
 
       const w0 = tokens[0].value.toLowerCase();
       const w1 = tokens[1]?.value.toLowerCase() ?? '';
+      let nextAfterStmt = i + 1;
 
-      // Dim / Const / Option
-      if (w0 === 'option') {
-        i++;
-        continue;
-      }
-      if (w0 === 'dim' || w0 === 'const') {
-        // Initialize variables
-        const varTok = tokens[1];
-        if (varTok) {
-          const eqIdx = findTopLevelToken(tokens, '=');
-          if (eqIdx !== -1) {
-            env.set(
-              varTok.value.toLowerCase(),
-              evalExpr(tokens.slice(eqIdx + 1), lineNum, env, withStack)
-            );
-          } else if (!env.has(varTok.value.toLowerCase())) {
-            env.set(varTok.value.toLowerCase(), null);
-          }
+      try {
+        // Dim / Const / Option
+        if (w0 === 'option') {
+          i++;
+          continue;
         }
-        i++;
-        continue;
-      }
-
-      // Exit statements
-      if (w0 === 'exit') {
-        if (w1 === 'for') throw new ExitSignal('for');
-        if (w1 === 'do') throw new ExitSignal('do');
-        if (w1 === 'sub') throw new ExitSignal('sub');
-        if (w1 === 'function') throw new ExitSignal('function');
-      }
-
-      // With ... End With
-      if (w0 === 'with') {
-        const endWithIdx = findMatchingEnd(parsedLines, i, endIdx, 'with', ['end', 'with']);
-        const targetObj = evalExpr(tokens.slice(1), lineNum, env, withStack);
-        withStack.push(targetObj);
-        try {
-          executeBlock(i + 1, endWithIdx - 1, env, withStack);
-        } finally {
-          withStack.pop();
-        }
-        i = endWithIdx + 1;
-        continue;
-      }
-
-      // For Each ... In ... Next
-      if (w0 === 'for' && w1 === 'each') {
-        const nextIdx = findMatchingForNext(parsedLines, i, endIdx);
-        const inIdx = tokens.findIndex((t) => t.value.toLowerCase() === 'in');
-        const varName = tokens[2]?.value.toLowerCase();
-        const collectionVal = evalExpr(tokens.slice(inIdx + 1), lineNum, env, withStack);
-
-        let items: VbaValue[] = [];
-        if (
-          collectionVal &&
-          typeof collectionVal === 'object' &&
-          !Array.isArray(collectionVal) &&
-          collectionVal.kind === 'range'
-        ) {
-          items = iterateRangeCoords(collectionVal.range).map((c) => ({
-            kind: 'range',
-            sheetName: collectionVal.sheetName,
-            range: { start: c, end: c },
-          }));
-        } else if (Array.isArray(collectionVal)) {
-          items = collectionVal;
-        }
-
-        for (const item of items) {
-          env.set(varName, item);
-          try {
-            executeBlock(i + 1, nextIdx - 1, env, withStack);
-          } catch (sig) {
-            if (sig instanceof ExitSignal && sig.kind === 'for') break;
-            throw sig;
-          }
-        }
-        i = nextIdx + 1;
-        continue;
-      }
-
-      // For i = start To end [Step step] ... Next
-      if (w0 === 'for') {
-        const nextIdx = findMatchingForNext(parsedLines, i, endIdx);
-        const eqIdx = tokens.findIndex((t) => t.value === '=');
-        const toIdx = tokens.findIndex((t) => t.value.toLowerCase() === 'to');
-        const stepIdx = tokens.findIndex((t) => t.value.toLowerCase() === 'step');
-        const varName = tokens[1].value.toLowerCase();
-
-        const startVal = toNumber(evalExpr(tokens.slice(eqIdx + 1, toIdx), lineNum, env, withStack));
-        const endVal = toNumber(
-          evalExpr(tokens.slice(toIdx + 1, stepIdx !== -1 ? stepIdx : tokens.length), lineNum, env, withStack)
-        );
-        const stepVal =
-          stepIdx !== -1
-            ? toNumber(evalExpr(tokens.slice(stepIdx + 1), lineNum, env, withStack))
-            : 1;
-
-        if (stepVal === 0) {
-          throw new VbaRuntimeError('For loop Step cannot be 0.', lineNum);
-        }
-
-        for (
-          let counter = startVal;
-          stepVal > 0 ? counter <= endVal : counter >= endVal;
-          counter += stepVal
-        ) {
-          env.set(varName, counter);
-          try {
-            executeBlock(i + 1, nextIdx - 1, env, withStack);
-          } catch (sig) {
-            if (sig instanceof ExitSignal && sig.kind === 'for') break;
-            throw sig;
-          }
-        }
-        i = nextIdx + 1;
-        continue;
-      }
-
-      // Do [While|Until cond] ... Loop [While|Until cond]
-      if (w0 === 'do') {
-        const loopIdx = findMatchingDoLoop(parsedLines, i, endIdx);
-        const loopTokens = parsedLines[loopIdx].tokens;
-        const hasPreCond = w1 === 'while' || w1 === 'until';
-        const l1 = loopTokens[1]?.value.toLowerCase() ?? '';
-        const hasPostCond = l1 === 'while' || l1 === 'until';
-
-        while (true) {
-          if (hasPreCond) {
-            const cond = toBool(evalExpr(tokens.slice(2), lineNum, env, withStack));
-            if (w1 === 'while' && !cond) break;
-            if (w1 === 'until' && cond) break;
-          }
-          try {
-            executeBlock(i + 1, loopIdx - 1, env, withStack);
-          } catch (sig) {
-            if (sig instanceof ExitSignal && sig.kind === 'do') break;
-            throw sig;
-          }
-          if (hasPostCond) {
-            const cond = toBool(evalExpr(loopTokens.slice(2), parsedLines[loopIdx].lineNum, env, withStack));
-            if (l1 === 'while' && !cond) break;
-            if (l1 === 'until' && cond) break;
-          }
-        }
-        i = loopIdx + 1;
-        continue;
-      }
-
-      // If ... Then
-      if (w0 === 'if') {
-        const thenIdx = tokens.findIndex((t) => t.value.toLowerCase() === 'then');
-        // Single-line If
-        if (thenIdx !== -1 && thenIdx < tokens.length - 1) {
-          const cond = toBool(evalExpr(tokens.slice(1, thenIdx), lineNum, env, withStack));
-          const elseIdx = findTopLevelKeyword(tokens, 'else', thenIdx + 1);
-          if (cond) {
-            const stmtTokens = elseIdx !== -1 ? tokens.slice(thenIdx + 1, elseIdx) : tokens.slice(thenIdx + 1);
-            executeSingleStatement(stmtTokens, lineNum, env, withStack);
-          } else if (elseIdx !== -1) {
-            executeSingleStatement(tokens.slice(elseIdx + 1), lineNum, env, withStack);
+        if (w0 === 'dim' || w0 === 'const') {
+          const entries = parseDeclVarEntries(tokens);
+          for (const entry of entries) {
+            if (entry.initTokens && entry.initTokens.length > 0) {
+              env.set(entry.name, evalExpr(entry.initTokens, lineNum, env, withStack));
+            } else if (!env.has(entry.name)) {
+              env.set(entry.name, null);
+            }
           }
           i++;
           continue;
         }
 
-        // Multi-line If
-        const branches = parseIfBranches(parsedLines, i, endIdx);
-        let executed = false;
-        for (const br of branches.cases) {
-          const cond =
-            br.condTokens === null
-              ? true
-              : toBool(evalExpr(br.condTokens, parsedLines[br.headerLineIdx].lineNum, env, withStack));
-          if (cond && !executed) {
-            executeBlock(br.bodyStart, br.bodyEnd, env, withStack);
-            executed = true;
-            break;
-          }
+        // Exit statements
+        if (w0 === 'exit') {
+          if (w1 === 'for') throw new ExitSignal('for');
+          if (w1 === 'do') throw new ExitSignal('do');
+          if (w1 === 'sub') throw new ExitSignal('sub');
+          if (w1 === 'function') throw new ExitSignal('function');
         }
-        i = branches.endIfIdx + 1;
-        continue;
-      }
 
-      // Select Case ... End Select
-      if (w0 === 'select' && w1 === 'case') {
-        const endSelectIdx = findMatchingEnd(parsedLines, i, endIdx, 'select', ['end', 'select']);
-        const testVal = coercePrimitive(evalExpr(tokens.slice(2), lineNum, env, withStack));
-        const cases = parseSelectCases(parsedLines, i, endSelectIdx);
-        for (const c of cases) {
-          if (c.isElse) {
-            executeBlock(c.bodyStart, c.bodyEnd, env, withStack);
-            break;
+        // With ... End With
+        if (w0 === 'with') {
+          const endWithIdx = findMatchingEnd(procLines, i, endIdx, 'with', ['end', 'with']);
+          nextAfterStmt = endWithIdx + 1;
+          const targetObj = evalExpr(tokens.slice(1), lineNum, env, withStack);
+          withStack.push(targetObj);
+          try {
+            executeBlock(procLines, i + 1, endWithIdx - 1, env, withStack, errCtx, procName, modKey, modName, blockDepth + 1);
+          } finally {
+            withStack.pop();
           }
-          const matched = c.matchExprs.some((exprToks) => {
-            const val = coercePrimitive(evalExpr(exprToks, parsedLines[c.headerIdx].lineNum, env, withStack));
-            return compareVba(testVal, val, '=');
-          });
-          if (matched) {
-            executeBlock(c.bodyStart, c.bodyEnd, env, withStack);
-            break;
-          }
+          i = endWithIdx + 1;
+          continue;
         }
-        i = endSelectIdx + 1;
-        continue;
-      }
 
-      // Normal statement(s), optionally split by ':'
-      executeSingleStatement(tokens, lineNum, env, withStack);
-      i++;
+        // For Each ... In ... Next
+        if (w0 === 'for' && w1 === 'each') {
+          const nextIdx = findMatchingForNext(procLines, i, endIdx);
+          nextAfterStmt = nextIdx + 1;
+          const inIdx = tokens.findIndex((t) => t.value.toLowerCase() === 'in');
+          const varName = tokens[2]?.value.toLowerCase();
+          const collectionVal = evalExpr(tokens.slice(inIdx + 1), lineNum, env, withStack);
+
+          let items: VbaValue[] = [];
+          if (
+            collectionVal &&
+            typeof collectionVal === 'object' &&
+            !Array.isArray(collectionVal) &&
+            collectionVal.kind === 'range'
+          ) {
+            items = iterateRangeCoords(collectionVal.range).map((c) => ({
+              kind: 'range',
+              sheetName: collectionVal.sheetName,
+              range: { start: c, end: c },
+            }));
+          } else if (Array.isArray(collectionVal)) {
+            items = collectionVal;
+          }
+
+          for (const item of items) {
+            env.set(varName, item);
+            try {
+              executeBlock(procLines, i + 1, nextIdx - 1, env, withStack, errCtx, procName, modKey, modName, blockDepth + 1);
+            } catch (sig) {
+              if (sig instanceof ExitSignal && sig.kind === 'for') break;
+              throw sig;
+            }
+          }
+          i = nextIdx + 1;
+          continue;
+        }
+
+        // For i = start To end [Step step] ... Next
+        if (w0 === 'for') {
+          const nextIdx = findMatchingForNext(procLines, i, endIdx);
+          nextAfterStmt = nextIdx + 1;
+          const eqIdx = tokens.findIndex((t) => t.value === '=');
+          const toIdx = tokens.findIndex((t) => t.value.toLowerCase() === 'to');
+          const stepIdx = tokens.findIndex((t) => t.value.toLowerCase() === 'step');
+          const varName = tokens[1].value.toLowerCase();
+
+          const startVal = toNumber(evalExpr(tokens.slice(eqIdx + 1, toIdx), lineNum, env, withStack));
+          const endVal = toNumber(
+            evalExpr(tokens.slice(toIdx + 1, stepIdx !== -1 ? stepIdx : tokens.length), lineNum, env, withStack)
+          );
+          const stepVal =
+            stepIdx !== -1
+              ? toNumber(evalExpr(tokens.slice(stepIdx + 1), lineNum, env, withStack))
+              : 1;
+
+          if (stepVal === 0) {
+            throw new VbaRuntimeError('For loop Step cannot be 0.', lineNum);
+          }
+
+          for (
+            let counter = startVal;
+            stepVal > 0 ? counter <= endVal : counter >= endVal;
+            counter += stepVal
+          ) {
+            writeVar(varName, counter, env, lineNum);
+            try {
+              executeBlock(procLines, i + 1, nextIdx - 1, env, withStack, errCtx, procName, modKey, modName, blockDepth + 1);
+            } catch (sig) {
+              if (sig instanceof ExitSignal && sig.kind === 'for') break;
+              throw sig;
+            }
+          }
+          i = nextIdx + 1;
+          continue;
+        }
+
+        // Do [While|Until cond] ... Loop [While|Until cond]
+        if (w0 === 'do') {
+          const loopIdx = findMatchingDoLoop(procLines, i, endIdx);
+          nextAfterStmt = loopIdx + 1;
+          const loopTokens = procLines[loopIdx].tokens;
+          const hasPreCond = w1 === 'while' || w1 === 'until';
+          const l1 = loopTokens[1]?.value.toLowerCase() ?? '';
+          const hasPostCond = l1 === 'while' || l1 === 'until';
+
+          while (true) {
+            if (hasPreCond) {
+              const cond = toBool(evalExpr(tokens.slice(2), lineNum, env, withStack));
+              if (w1 === 'while' && !cond) break;
+              if (w1 === 'until' && cond) break;
+            }
+            try {
+              executeBlock(procLines, i + 1, loopIdx - 1, env, withStack, errCtx, procName, modKey, modName, blockDepth + 1);
+            } catch (sig) {
+              if (sig instanceof ExitSignal && sig.kind === 'do') break;
+              throw sig;
+            }
+            if (hasPostCond) {
+              const cond = toBool(evalExpr(loopTokens.slice(2), procLines[loopIdx].lineNum, env, withStack));
+              if (l1 === 'while' && !cond) break;
+              if (l1 === 'until' && cond) break;
+            }
+          }
+          i = loopIdx + 1;
+          continue;
+        }
+
+        // If ... Then
+        if (w0 === 'if') {
+          const thenIdx = tokens.findIndex((t) => t.value.toLowerCase() === 'then');
+          // Single-line If
+          if (thenIdx !== -1 && thenIdx < tokens.length - 1) {
+            const cond = toBool(evalExpr(tokens.slice(1, thenIdx), lineNum, env, withStack));
+            const elseIdx = findTopLevelKeyword(tokens, 'else', thenIdx + 1);
+            if (cond) {
+              const stmtTokens = elseIdx !== -1 ? tokens.slice(thenIdx + 1, elseIdx) : tokens.slice(thenIdx + 1);
+              executeSingleStatement(stmtTokens, lineNum, env, withStack, errCtx);
+            } else if (elseIdx !== -1) {
+              executeSingleStatement(tokens.slice(elseIdx + 1), lineNum, env, withStack, errCtx);
+            }
+            i++;
+            continue;
+          }
+
+          // Multi-line If
+          const branches = parseIfBranches(procLines, i, endIdx);
+          nextAfterStmt = branches.endIfIdx + 1;
+          let executed = false;
+          for (const br of branches.cases) {
+            const cond =
+              br.condTokens === null
+                ? true
+                : toBool(evalExpr(br.condTokens, procLines[br.headerLineIdx].lineNum, env, withStack));
+            if (cond && !executed) {
+              executeBlock(procLines, br.bodyStart, br.bodyEnd, env, withStack, errCtx, procName, modKey, modName, blockDepth + 1);
+              executed = true;
+              break;
+            }
+          }
+          i = branches.endIfIdx + 1;
+          continue;
+        }
+
+        // Select Case ... End Select
+        if (w0 === 'select' && w1 === 'case') {
+          const endSelectIdx = findMatchingEnd(procLines, i, endIdx, 'select', ['end', 'select']);
+          nextAfterStmt = endSelectIdx + 1;
+          const testVal = coercePrimitive(evalExpr(tokens.slice(2), lineNum, env, withStack));
+          const cases = parseSelectCases(procLines, i, endSelectIdx);
+          for (const c of cases) {
+            if (c.isElse) {
+              executeBlock(procLines, c.bodyStart, c.bodyEnd, env, withStack, errCtx, procName, modKey, modName, blockDepth + 1);
+              break;
+            }
+            const matched = c.matchExprs.some((exprToks) => {
+              const val = coercePrimitive(evalExpr(exprToks, procLines[c.headerIdx].lineNum, env, withStack));
+              return compareVba(testVal, val, '=');
+            });
+            if (matched) {
+              executeBlock(procLines, c.bodyStart, c.bodyEnd, env, withStack, errCtx, procName, modKey, modName, blockDepth + 1);
+              break;
+            }
+          }
+          i = endSelectIdx + 1;
+          continue;
+        }
+
+        // Normal statement(s), optionally split by ':'
+        executeSingleStatement(tokens, lineNum, env, withStack, errCtx);
+        i++;
+      } catch (err) {
+        if (
+          err instanceof ExitSignal ||
+          err instanceof ErrorGoToSignal ||
+          err instanceof ResumeSignal
+        ) {
+          throw err;
+        }
+        const runtimeErr =
+          err instanceof VbaRuntimeError
+            ? new VbaRuntimeError(
+                err.message,
+                err.line,
+                err.errNumber,
+                err.source ?? procName,
+                err.moduleKey ?? modKey,
+                err.moduleName ?? modName
+              )
+            : new VbaRuntimeError(
+                err instanceof Error ? err.message : 'Unexpected runtime error.',
+                lineNum,
+                undefined,
+                procName,
+                modKey,
+                modName
+              );
+        if (errCtx.mode === 'resume_next') {
+          setErr(runtimeErr, procName);
+          i = nextAfterStmt;
+          continue;
+        }
+        if (errCtx.mode === 'goto' && !errCtx.inHandler && errCtx.label) {
+          if (blockDepth > 0) {
+            throw runtimeErr;
+          }
+          setErr(runtimeErr, procName);
+          errCtx.inHandler = true;
+          errCtx.lastErrorLineIdx = i;
+          errCtx.lastErrorNextIdx = nextAfterStmt;
+          throw new ErrorGoToSignal(errCtx.label);
+        }
+        throw runtimeErr;
+      }
     }
+  };
+
+  const evalRaiseArgs = (
+    tokens: VbaToken[],
+    lineNum: number,
+    env: Map<string, VbaValue>,
+    withStack: VbaValue[]
+  ): VbaValue[] => {
+    const args: VbaValue[] = [];
+    let start = 0;
+    let depth = 0;
+    for (let i = 0; i <= tokens.length; i++) {
+      if (i === tokens.length || (tokens[i].value === ',' && depth === 0)) {
+        const slice = tokens.slice(start, i);
+        args.push(slice.length > 0 ? evalExpr(slice, lineNum, env, withStack) : null);
+        start = i + 1;
+      } else if (tokens[i].value === '(') depth++;
+      else if (tokens[i].value === ')') depth--;
+    }
+    return args;
   };
 
   const executeSingleStatement = (
     tokens: VbaToken[],
     lineNum: number,
     env: Map<string, VbaValue>,
-    withStack: VbaValue[]
+    withStack: VbaValue[],
+    errCtx: ProcErrorState
   ) => {
     if (tokens.length === 0) return;
 
     // Split on top-level ':'
     const colIdx = findTopLevelToken(tokens, ':');
     if (colIdx !== -1) {
-      executeSingleStatement(tokens.slice(0, colIdx), lineNum, env, withStack);
-      executeSingleStatement(tokens.slice(colIdx + 1), lineNum, env, withStack);
+      executeSingleStatement(tokens.slice(0, colIdx), lineNum, env, withStack, errCtx);
+      executeSingleStatement(tokens.slice(colIdx + 1), lineNum, env, withStack, errCtx);
       return;
     }
 
     const w0 = tokens[0].value.toLowerCase();
+    const w1 = tokens[1]?.value.toLowerCase() ?? '';
+    const w2 = tokens[2]?.value.toLowerCase() ?? '';
+
+    // On Error Resume Next | On Error GoTo 0 | On Error GoTo -1 | On Error GoTo Label
+    if (w0 === 'on' && w1 === 'error') {
+      if (w2 === 'resume' && tokens[3]?.value.toLowerCase() === 'next') {
+        errCtx.mode = 'resume_next';
+        errCtx.label = undefined;
+        errCtx.inHandler = false;
+        clearErr();
+        return;
+      }
+      if (w2 === 'goto') {
+        const targetTok = tokens[3];
+        if (!targetTok) {
+          throw new VbaRuntimeError('Expected label, 0, or -1 after "On Error GoTo".', lineNum);
+        }
+        if (targetTok.value === '0') {
+          errCtx.mode = 'default';
+          errCtx.label = undefined;
+          errCtx.inHandler = false;
+          clearErr();
+          return;
+        }
+        if (targetTok.value === '-' && tokens[4]?.value === '1') {
+          errCtx.inHandler = false;
+          clearErr();
+          return;
+        }
+        errCtx.mode = 'goto';
+        errCtx.label = targetTok.value.toLowerCase();
+        errCtx.inHandler = false;
+        clearErr();
+        return;
+      }
+      throw new VbaRuntimeError('Unsupported On Error syntax. Use "On Error Resume Next" or "On Error GoTo <Label|0|-1>".', lineNum);
+    }
+
+    // Resume | Resume Next | Resume <Label>
+    if (w0 === 'resume') {
+      if (tokens.length === 1) {
+        throw new ResumeSignal('current', undefined, lineNum);
+      }
+      if (w1 === 'next') {
+        throw new ResumeSignal('next', undefined, lineNum);
+      }
+      throw new ResumeSignal('label', w1, lineNum);
+    }
+
+    // Err.Raise num, [source], [description] (statement form without parens)
+    if (w0 === 'err' && tokens[1]?.value === '.' && w2 === 'raise' && tokens[3]?.value !== '(') {
+      const args = evalRaiseArgs(tokens.slice(3), lineNum, env, withStack);
+      const raiseNum = Math.trunc(toNumber(args[0] ?? 1004));
+      const raiseSrc =
+        args[1] !== undefined && args[1] !== null && toStr(args[1]) !== ''
+          ? toStr(args[1])
+          : 'VBAProject';
+      const raiseDesc =
+        args[2] !== undefined && args[2] !== null && toStr(args[2]) !== ''
+          ? toStr(args[2])
+          : `Run-time error '${raiseNum}'`;
+      throw new VbaRuntimeError(raiseDesc, lineNum, raiseNum, raiseSrc);
+    }
 
     // Debug.Print ...
-    if (w0 === 'debug' && tokens[1]?.value === '.' && tokens[2]?.value.toLowerCase() === 'print') {
+    if (w0 === 'debug' && tokens[1]?.value === '.' && w2 === 'print') {
       const val = evalExpr(tokens.slice(3), lineNum, env, withStack);
       logs.push({
         id: `print-${logs.length}-${Date.now()}`,
@@ -1931,10 +2632,35 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
       return;
     }
 
-    // Call SubName arg1, arg2
+    // Call [ModuleName.]SubName arg1, arg2
     const stmtToks = w0 === 'call' ? tokens.slice(1) : tokens;
-    const procName = stmtToks[0]?.value.toLowerCase();
-    const userProc = procedures.get(procName);
+    const firstKey = stmtToks[0]?.value.toLowerCase();
+
+    // Qualified cross-module call: Module2.HelperSub ... or Call Module2.HelperSub(a, b)
+    if (stmtToks.length >= 3 && stmtToks[1]?.value === '.' && modulesByKey.has(firstKey)) {
+      const targetMod = modulesByKey.get(firstKey)!;
+      const targetProcName = stmtToks[2].value.toLowerCase();
+      const targetProc = targetMod.procedures.get(targetProcName);
+      if (!targetProc) {
+        throw new VbaRuntimeError(
+          `Sub or Function "${stmtToks[2].value}" not found in module "${targetMod.displayName}".`,
+          lineNum
+        );
+      }
+      if (targetProc.visibility === 'private' && targetProc.moduleKey !== currentModuleKey) {
+        throw new VbaRuntimeError(
+          `Cannot call Private ${targetProc.kind === 'sub' ? 'Sub' : 'Function'} "${targetProc.displayName}" in ${targetMod.displayName}.`,
+          lineNum
+        );
+      }
+      const argSlice =
+        stmtToks[3]?.value === '(' ? stmtToks.slice(4, -1) : stmtToks.slice(3);
+      const args = evalArgTokens(argSlice, lineNum, env, withStack);
+      runProcedure(targetProc, args);
+      return;
+    }
+
+    const userProc = resolveProcedure(firstKey, currentModuleKey);
     if (userProc) {
       const argSlice =
         stmtToks[1]?.value === '(' ? stmtToks.slice(2, -1) : stmtToks.slice(1);
@@ -1943,11 +2669,22 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
       return;
     }
 
-    // Expression call (e.g. Range("A1:C1").Merge, .ClearContents or .Select)
+    // Expression call (e.g. Range("A1:C1").Merge, Err.Clear, .ClearContents or .Select)
     evalExpr(stmtToks, lineNum, env, withStack, true);
   };
 
   try {
+    // Initialize module-level / global Const expressions before running targetSub
+    for (const init of pendingConstInits) {
+      const prevMod = currentModuleKey;
+      currentModuleKey = init.mod.key;
+      try {
+        init.slot.value = evalExpr(init.initTokens, init.lineNum, new Map(), []);
+      } finally {
+        currentModuleKey = prevMod;
+      }
+    }
+
     runProcedure(targetSub, []);
     sheets = recalculateSheets(sheets);
 
@@ -1975,7 +2712,19 @@ export function executeVbaMacro(input: RunMacroInput): RunMacroOutput {
         ? err
         : new VbaRuntimeError(err instanceof Error ? err.message : 'Unexpected runtime error.', 1);
 
-    return makeErrorResult(input, startTime, runtimeErr.line, runtimeErr.message, logs);
+    const isOtherMod = Boolean(runtimeErr.moduleKey && runtimeErr.moduleKey !== activeMod.key);
+    const displayMsg =
+      isOtherMod && runtimeErr.moduleName
+        ? `[${runtimeErr.moduleName}] ${runtimeErr.message}`
+        : runtimeErr.message;
+
+    return makeErrorResult(
+      input,
+      startTime,
+      isOtherMod ? 1 : runtimeErr.line,
+      displayMsg,
+      logs
+    );
   }
 }
 

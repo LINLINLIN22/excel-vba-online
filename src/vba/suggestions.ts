@@ -159,6 +159,41 @@ export const VBA_DOT_PROPERTIES: VbaSuggestion[] = [
     kind: 'property',
     description: 'Get the 1-based column number of the first cell.',
   },
+  {
+    label: 'Number',
+    insertText: 'Number',
+    kind: 'property',
+    signature: 'Err.Number',
+    description: 'Error number of the current runtime error (0 when no error).',
+  },
+  {
+    label: 'Description',
+    insertText: 'Description',
+    kind: 'property',
+    signature: 'Err.Description',
+    description: 'Text description of the current runtime error.',
+  },
+  {
+    label: 'Source',
+    insertText: 'Source',
+    kind: 'property',
+    signature: 'Err.Source',
+    description: 'Name of the procedure or object that raised the error.',
+  },
+  {
+    label: 'Clear',
+    insertText: 'Clear',
+    kind: 'function',
+    signature: 'Err.Clear',
+    description: 'Reset Err.Number to 0 and clear error details.',
+  },
+  {
+    label: 'Raise',
+    insertText: 'Raise 1004, , "Custom error"',
+    kind: 'function',
+    signature: 'Err.Raise Number, [Source], [Description]',
+    description: 'Trigger a custom runtime error.',
+  },
 ];
 
 export const VBA_GLOBAL_SUGGESTIONS: VbaSuggestion[] = [
@@ -231,6 +266,41 @@ export const VBA_GLOBAL_SUGGESTIONS: VbaSuggestion[] = [
     kind: 'function',
     signature: 'MsgBox prompt, [buttons], [title]',
     description: 'Display an alert dialog message to the user.',
+  },
+  {
+    label: 'On Error Resume Next',
+    insertText: 'On Error Resume Next',
+    kind: 'snippet',
+    signature: 'On Error Resume Next',
+    description: 'Continue execution on the next line when a runtime error occurs.',
+  },
+  {
+    label: 'On Error GoTo',
+    insertText: 'On Error GoTo ErrHandler\n\nExit Sub\nErrHandler:\n    Debug.Print Err.Number & ": " & Err.Description',
+    kind: 'snippet',
+    signature: 'On Error GoTo Label | 0 | -1',
+    description: 'Jump to an error-handling label when a runtime error occurs.',
+  },
+  {
+    label: 'Err',
+    insertText: 'Err.',
+    kind: 'object',
+    signature: 'Err.Number | .Description | .Source | .Clear | .Raise',
+    description: 'Inspect, clear, or raise runtime error information.',
+  },
+  {
+    label: 'Public (Global Var)',
+    insertText: 'Public gTotal As Double',
+    kind: 'keyword',
+    signature: 'Public varName As DataType',
+    description: 'Declare a project-wide global variable shared across all .bas modules.',
+  },
+  {
+    label: 'Call Module2.SubName',
+    insertText: 'Call Module2.HelperSub',
+    kind: 'snippet',
+    signature: 'Call ModuleName.ProcName(args)',
+    description: 'Call a Public Sub or Function in another .bas module.',
   },
   {
     label: 'Dim ... As',

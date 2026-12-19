@@ -166,6 +166,8 @@ export const QUICK_GUIDE_SECTIONS = [
       { key: 'For ... Next / For Each', desc: '逐列或逐格走訪儲存格範圍的迴圈' },
       { key: 'If ... ElseIf ... End If', desc: '條件判斷（支援 =、<>、<、>、And、Or、Not）與 Select Case' },
       { key: 'RGB(r, g, b)', desc: '自訂 .Interior.Color 底色與 .Font.Color 文字色彩' },
+      { key: 'On Error / Err', desc: '支援 On Error Resume Next、GoTo 標籤、0/-1、Resume 與 Err 物件' },
+      { key: 'Public / Module.Sub', desc: '支援模組層級／跨模組全域變數與跨 .bas 呼叫 Public Sub/Function' },
       { key: 'Debug.Print / MsgBox', desc: '在編輯器下方輸出偵錯訊息或顯示彈窗訊息' },
     ],
   },
